@@ -9,6 +9,7 @@ pub enum EditorMode {
     Character,
     Customize,
     Object,
+    MeshEdit,
     Rig,
     Pose,
     Animation,
@@ -20,10 +21,11 @@ pub enum EditorMode {
 }
 
 impl EditorMode {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Character,
         Self::Customize,
         Self::Object,
+        Self::MeshEdit,
         Self::Rig,
         Self::Pose,
         Self::Animation,
@@ -39,6 +41,7 @@ impl EditorMode {
             Self::Character => "Character",
             Self::Customize => "Customize",
             Self::Object => "Object",
+            Self::MeshEdit => "Mesh Edit",
             Self::Rig => "Rig",
             Self::Pose => "Pose",
             Self::Animation => "Animation",
@@ -55,6 +58,7 @@ impl EditorMode {
             Self::Character => icons::USER_CIRCLE,
             Self::Customize => icons::PALETTE,
             Self::Object => icons::CUBE,
+            Self::MeshEdit => icons::CUBE,
             Self::Rig => icons::SPARKLE,
             Self::Pose => icons::USER,
             Self::Animation => icons::SLIDERS,
@@ -72,21 +76,27 @@ impl EditorMode {
             Self::Character
                 | Self::Customize
                 | Self::Object
+                | Self::MeshEdit
+                | Self::Rig
+                | Self::Pose
+                | Self::Animation
+                | Self::Expression
                 | Self::Material
                 | Self::Asset
                 | Self::Export
+                | Self::Ai
         )
     }
 
+    /// Stage a mode is slated to arrive in, when it is not yet implemented.
+    /// All current modes are implemented, so this is `None` for every variant;
+    /// kept for the "coming soon" empty-state path used by future modes.
     pub fn coming_soon_stage(self) -> Option<u32> {
-        match self {
-            Self::Rig => Some(23),
-            Self::Pose => Some(24),
-            Self::Animation => Some(25),
-            Self::Expression => Some(26),
-            Self::Ai => Some(32),
-            _ => None,
-        }
+        debug_assert!(
+            self.implemented(),
+            "every mode is currently implemented; update coming_soon_stage when adding one"
+        );
+        None
     }
 }
 
@@ -102,6 +112,16 @@ pub enum LeftSection {
     Expression,
     Skinning,
     Diagnostics,
+    SkeletonTree,
+    PoseGallery,
+    ClipGallery,
+    ClipTimeline,
+    ExpressionGallery,
+    AssetSearch,
+    ScriptPanel,
+    ProjectPanel,
+    AiChat,
+    MeshEditPanel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +171,39 @@ const OBJECT_SECTIONS: &[LeftSection] = &[
     LeftSection::Diagnostics,
 ];
 
+const MESH_EDIT_SECTIONS: &[LeftSection] = &[
+    LeftSection::MeshEditPanel,
+    LeftSection::Model,
+    LeftSection::Diagnostics,
+];
+
+const RIG_SECTIONS: &[LeftSection] = &[
+    LeftSection::SkeletonTree,
+    LeftSection::Model,
+    LeftSection::Diagnostics,
+];
+
+const POSE_SECTIONS: &[LeftSection] = &[
+    LeftSection::PoseGallery,
+    LeftSection::SkeletonTree,
+    LeftSection::Model,
+    LeftSection::Diagnostics,
+];
+
+const ANIMATION_SECTIONS: &[LeftSection] = &[
+    LeftSection::ClipGallery,
+    LeftSection::ClipTimeline,
+    LeftSection::Animation,
+    LeftSection::Model,
+    LeftSection::Diagnostics,
+];
+
+const EXPRESSION_MODE_SECTIONS: &[LeftSection] = &[
+    LeftSection::ExpressionGallery,
+    LeftSection::Model,
+    LeftSection::Diagnostics,
+];
+
 const MATERIAL_SECTIONS: &[LeftSection] = &[
     LeftSection::Equipped,
     LeftSection::Expression,
@@ -159,8 +212,17 @@ const MATERIAL_SECTIONS: &[LeftSection] = &[
 ];
 
 const ASSET_SECTIONS: &[LeftSection] = &[
+    LeftSection::AssetSearch,
     LeftSection::Categories,
     LeftSection::AssetList,
+    LeftSection::Model,
+    LeftSection::Diagnostics,
+];
+
+const AI_SECTIONS: &[LeftSection] = &[
+    LeftSection::AiChat,
+    LeftSection::ProjectPanel,
+    LeftSection::ScriptPanel,
     LeftSection::Model,
     LeftSection::Diagnostics,
 ];
@@ -176,14 +238,15 @@ pub fn mode_layout(mode: EditorMode) -> ModeLayout {
         EditorMode::Character => CHARACTER_SECTIONS,
         EditorMode::Customize => CUSTOMIZE_SECTIONS,
         EditorMode::Object => OBJECT_SECTIONS,
+        EditorMode::MeshEdit => MESH_EDIT_SECTIONS,
+        EditorMode::Rig => RIG_SECTIONS,
         EditorMode::Material => MATERIAL_SECTIONS,
         EditorMode::Asset => ASSET_SECTIONS,
         EditorMode::Export => EXPORT_SECTIONS,
-        EditorMode::Rig
-        | EditorMode::Pose
-        | EditorMode::Animation
-        | EditorMode::Expression
-        | EditorMode::Ai => &[],
+        EditorMode::Pose => POSE_SECTIONS,
+        EditorMode::Animation => ANIMATION_SECTIONS,
+        EditorMode::Expression => EXPRESSION_MODE_SECTIONS,
+        EditorMode::Ai => AI_SECTIONS,
     };
     ModeLayout {
         left_sections,
@@ -199,9 +262,10 @@ mod tests {
 
     #[test]
     fn all_modes_cover_every_variant() {
-        assert_eq!(EditorMode::ALL.len(), 11);
+        assert_eq!(EditorMode::ALL.len(), 12);
         assert_eq!(EditorMode::default(), EditorMode::Character);
         assert!(EditorMode::ALL.contains(&EditorMode::Ai));
+        assert!(EditorMode::ALL.contains(&EditorMode::MeshEdit));
     }
 
     #[test]

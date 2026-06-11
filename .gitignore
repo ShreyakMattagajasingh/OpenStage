@@ -5,6 +5,10 @@ Cargo.lock.bak
 .vscode/
 .idea/
 
+# Secrets — AI provider keys. `.env.example` is tracked; `.env` is not.
+.env
+!.env.example
+
 # Private planning docs
 /plan.md
 /newplan.md
@@ -15,6 +19,9 @@ Cargo.lock.bak
 /user_data/settings.json
 /user_data/asset_catalog.sqlite
 /user_data/characters/*.json
+/user_data/poses/*.json
+/user_data/clips/*.json
+/user_data/scripts/*.json
 /user_data/debug_screenshots/*
 /user_data/exports/*
 /user_data/perf/*

@@ -89,6 +89,25 @@ impl Vertex {
     }
 }
 
+/// Extract just the positions from a vertex array (Stage 36 — CPU-side mesh
+/// editing keeps positions separately so they can be picked and dragged).
+pub fn positions_of(vertices: &[Vertex]) -> Vec<[f32; 3]> {
+    vertices.iter().map(|v| v.pos).collect()
+}
+
+/// Overwrite the `pos` field of each vertex from `positions`. Returns `false`
+/// (no mutation) when the lengths differ. Pure so it can be unit-tested without
+/// a GPU device; `Mesh::update_positions` wraps the buffer upload around it.
+pub fn patch_positions(vertices: &mut [Vertex], positions: &[[f32; 3]]) -> bool {
+    if positions.len() != vertices.len() {
+        return false;
+    }
+    for (v, p) in vertices.iter_mut().zip(positions) {
+        v.pos = *p;
+    }
+    true
+}
+
 pub struct Mesh {
     pub vbuf: wgpu::Buffer,
     pub ibuf: wgpu::Buffer,
@@ -97,6 +116,9 @@ pub struct Mesh {
     /// Local-space bounding box. Used by callers to fit/center the mesh into
     /// the scene without baking a normalization transform into the geometry.
     pub bbox: Aabb,
+    /// CPU copy of the vertices, retained so Mesh Edit mode can patch positions
+    /// and re-upload (Stage 36). Empty for meshes built before this was added.
+    cpu_vertices: Vec<Vertex>,
 }
 
 impl Mesh {
@@ -110,7 +132,8 @@ impl Mesh {
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}.vbuf")),
             contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            // COPY_DST so Mesh Edit mode can re-upload patched positions.
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}.ibuf")),
@@ -124,7 +147,20 @@ impl Mesh {
             index_count: indices.len() as u32,
             is_skinned,
             bbox,
+            cpu_vertices: vertices.to_vec(),
         }
+    }
+
+    /// Patch vertex positions and re-upload the vertex buffer to the GPU.
+    /// `positions` must contain one entry per vertex; returns `false` (no-op)
+    /// on a length mismatch. Recomputes the bounding box from the new positions.
+    pub fn update_positions(&mut self, queue: &wgpu::Queue, positions: &[[f32; 3]]) -> bool {
+        if !patch_positions(&mut self.cpu_vertices, positions) {
+            return false;
+        }
+        queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.cpu_vertices));
+        self.bbox = Aabb::from_vertices(&self.cpu_vertices);
+        true
     }
 
     /// Axis-aligned cube of edge `size`, centered at origin. Per-face normals
@@ -177,5 +213,40 @@ impl Mesh {
         }
 
         Self::from_data(device, "cube", &v, &indices, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_of_extracts_pos_in_order() {
+        let verts = [
+            Vertex::new([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+            Vertex::new([4.0, 5.0, 6.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+        ];
+        assert_eq!(positions_of(&verts), vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    }
+
+    #[test]
+    fn patch_positions_updates_in_place() {
+        let mut verts = [
+            Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+            Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+        ];
+        assert!(patch_positions(&mut verts, &[[7.0, 8.0, 9.0], [1.0, 1.0, 1.0]]));
+        assert_eq!(verts[0].pos, [7.0, 8.0, 9.0]);
+        assert_eq!(verts[1].pos, [1.0, 1.0, 1.0]);
+        // Other attributes are untouched.
+        assert_eq!(verts[0].normal, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn patch_positions_rejects_length_mismatch() {
+        let mut verts = [Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0])];
+        assert!(!patch_positions(&mut verts, &[[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]));
+        // Unchanged on rejection.
+        assert_eq!(verts[0].pos, [0.0, 0.0, 0.0]);
     }
 }

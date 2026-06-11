@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use assets::metadata::{AssetCategory, AssetMeta};
+use assets::metadata::{validate_visual_for_category, AssetCategory, AssetMeta};
 use assets::Catalog;
 use tracing::info;
 
@@ -50,19 +50,7 @@ pub fn run_import(args: &ImportArgs) -> Result<ImportReport> {
         serde_json::from_str::<AssetMeta>(&text)
             .with_context(|| format!("parse sidecar {}", meta_path.display()))?
     } else {
-        AssetMeta {
-            id: String::new(),
-            display_name: String::new(),
-            category: AssetCategory::Body,
-            model: String::new(),
-            thumbnail: None,
-            supports_color: false,
-            default_color: None,
-            compatible_body_types: Vec::new(),
-            compatible_skeleton: None,
-            tags: Vec::new(),
-            version: 1,
-        }
+        AssetMeta::default()
     };
 
     if let Some(id) = &args.id {
@@ -116,6 +104,15 @@ pub fn run_import(args: &ImportArgs) -> Result<ImportReport> {
     {
         meta.compatible_skeleton = Some(animation::Skeleton::AVATAR_SKELETON_V1.to_string());
     }
+
+    // Validate category-specific visual metadata if provided.
+    if let Some(visual) = &meta.visual {
+        validate_visual_for_category(meta.category, visual)
+            .map_err(|e| anyhow!("visual metadata validation failed: {e}"))?;
+    }
+
+    // All imports written/rewritten by this tool are schema v2.
+    meta.version = 2;
 
     paths::validate_asset_id(&meta.id)?;
 
@@ -294,14 +291,8 @@ mod tests {
             id: "body_sidecar_test_001".into(),
             display_name: "Sidecar Name".into(),
             category: AssetCategory::Body,
-            model: String::new(),
-            thumbnail: None,
-            supports_color: false,
-            default_color: None,
-            compatible_body_types: Vec::new(),
-            compatible_skeleton: None,
             tags: vec!["from_sidecar".into()],
-            version: 1,
+            ..AssetMeta::default()
         };
         let sidecar_path = root.join("sidecar.json");
         std::fs::write(&sidecar_path, serde_json::to_string(&sidecar).unwrap()).unwrap();

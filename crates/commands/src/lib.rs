@@ -2,20 +2,34 @@
 
 mod command;
 mod context;
+pub mod dry_run;
 mod error;
 mod history;
 mod router;
+pub mod script;
 mod validation;
 
 pub use command::{
-    AvatarEquipAssetPayload, CommandEnvelope, CommandName, CommandPayload, CommandResult,
-    CommandSource, EditorSetModePayload, MaterialSetColorPayload, MaterialTarget,
-    SceneSetLockedPayload, SceneSetVisiblePayload, SelectionClearPayload, SelectionSetPayload,
-    TransformApplyDeltaPayload, TransformResetPayload, TransformSetRotationPayload,
-    TransformSetScalePayload, TransformSetTranslationPayload,
+    AnimationCreateClipPayload, AnimationDeleteClipPayload, AnimationDeleteKeyframePayload,
+    AnimationInsertKeyframePayload, AnimationSetActiveClipPayload, AvatarEquipAssetPayload,
+    CommandEnvelope, CommandName, CommandPayload, CommandResult, CommandSource,
+    EditorSetModePayload, ExpressionApplyPresetPayload, ExpressionSetBlendWeightPayload,
+    MaterialSetColorPayload, MaterialTarget, MeshGeneratePayload, MeshMoveVertexPayload,
+    MeshMoveVerticesPayload, PoseApplyPayload, PoseResetPayload,
+    ProjectClosePayload, ProjectNewPayload, ProjectOpenPayload, ProjectSaveAsPayload,
+    ProjectSavePayload, ProjectValidatePayload, SceneSetLockedPayload, SceneSetVisiblePayload,
+    SelectionClearPayload, SelectionSetPayload, SkeletonAddAttachmentPointPayload,
+    SkeletonRemoveAttachmentPointPayload, SkeletonSetAttachmentPointPayload,
+    SkeletonSetBoneDisplayNamePayload, SkeletonSetBoneLockFlagsPayload,
+    SkeletonSetBoneMirrorPayload, TransformApplyDeltaPayload, TransformResetPayload,
+    TransformSetRotationPayload, TransformSetScalePayload, TransformSetTranslationPayload,
 };
 pub use context::CommandRuntime;
+pub use dry_run::{DryRunBatchReport, DryRunReport, PredictedChange};
 pub use error::CommandError;
 pub use history::{CommandHistory, UndoRecord};
 pub use router::CommandRouter;
+pub use script::{
+    CommandScript, HistoryExportOptions, ScriptRunReport, ScriptStep, ScriptStepResult,
+};
 pub use validation::{ValidationResult, ValidationSeverity, ValidationWarning};

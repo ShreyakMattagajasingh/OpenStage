@@ -11,6 +11,9 @@ pub struct AnimationPlayer {
     pub playing: bool,
     pub looping: bool,
     pub playback_speed: f32,
+    /// Frames-per-second used for frame ↔ time conversions in authored clips.
+    /// Defaults to 30. Set from `SavedClip.fps` when an authored clip is applied.
+    pub fps: u32,
 }
 
 impl Default for AnimationPlayer {
@@ -21,6 +24,7 @@ impl Default for AnimationPlayer {
             playing: false,
             looping: true,
             playback_speed: 1.0,
+            fps: 30,
         }
     }
 }
@@ -79,6 +83,16 @@ impl AnimationPlayer {
         clips
             .get(self.selected_clip)
             .map(|clip| clip.sample(self.time, bone_count))
+    }
+
+    /// Current playback position as a frame number (rounded).
+    pub fn current_frame(&self) -> u32 {
+        (self.time * self.fps.max(1) as f32).round() as u32
+    }
+
+    /// Seek to a specific frame number.
+    pub fn seek_to_frame(&mut self, frame: u32, clip: &AnimationClip) {
+        self.seek(frame as f32 / self.fps.max(1) as f32, clip);
     }
 }
 

@@ -6,6 +6,7 @@
 //! ergonomics (string IDs for serde-friendly UI actions, depth pre-computed
 //! for outliner indent) out of the otherwise rendering-free scene crate.
 
+use avatar::Slot;
 use scene::{SceneGraph, SceneObject, SceneObjectKind, SceneSelection};
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +42,7 @@ pub enum InspectorDetail {
     Bone(InspectorBone),
     Material(InspectorMaterial),
     AnimationClip(InspectorClip),
+    BlendshapeSet(InspectorBlendshapeSet),
     Camera(InspectorBasic),
     Light(InspectorBasic),
     Other(InspectorBasic),
@@ -85,6 +87,9 @@ pub struct InspectorSkeleton {
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
     pub locked: bool,
+    pub attachment_points: Vec<InspectorAttachmentPoint>,
+    pub available_bones: Vec<InspectorBoneChoice>,
+    pub validation: Option<scene::SkeletonValidationReport>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -96,6 +101,43 @@ pub struct InspectorBone {
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
     pub locked: bool,
+    pub display_name: Option<String>,
+    pub translation_locked: bool,
+    pub rotation_locked: bool,
+    pub scale_locked: bool,
+    pub mirror_bone: Option<String>,
+    pub available_mirror_bones: Vec<InspectorBoneChoice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectorBoneChoice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectorAttachmentPoint {
+    pub id: String,
+    pub name: String,
+    pub bone_id: String,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub compatible_slots: Vec<Slot>,
+}
+
+impl Default for InspectorAttachmentPoint {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            bone_id: String::new(),
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            compatible_slots: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -112,6 +154,13 @@ pub struct InspectorClip {
     pub fps: Option<f32>,
     pub duration_frames: Option<u32>,
     pub looping: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InspectorBlendshapeSet {
+    pub id: String,
+    pub current_preset: String,
+    pub blend_weight: f32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -233,11 +282,18 @@ fn build_detail(graph: &SceneGraph, obj: &SceneObject) -> InspectorDetail {
             })
         }
         SceneObjectKind::Skeleton => {
-            let bones: Vec<&SceneObject> = graph
-                .list_children(&obj.id)
-                .into_iter()
+            let descendants = graph.list_descendants(&obj.id);
+            let bones: Vec<&SceneObject> = descendants
+                .iter()
+                .filter_map(|id| graph.get_object(id))
                 .filter(|c| matches!(c.kind, SceneObjectKind::Bone))
                 .collect();
+            let attachment_points: Vec<&SceneObject> = descendants
+                .iter()
+                .filter_map(|id| graph.get_object(id))
+                .filter(|c| matches!(c.kind, SceneObjectKind::AttachmentPoint))
+                .collect();
+            let available_bones = bone_choices(&bones);
             let root_bone = bones
                 .iter()
                 .find(|b| b.parent.as_ref() == Some(&obj.id))
@@ -251,6 +307,12 @@ fn build_detail(graph: &SceneGraph, obj: &SceneObject) -> InspectorDetail {
                 rotation: obj.transform.rotation,
                 scale: obj.transform.scale,
                 locked: obj.locked,
+                attachment_points: attachment_points
+                    .into_iter()
+                    .map(|attachment| build_attachment_point(graph, attachment))
+                    .collect(),
+                available_bones,
+                validation: graph.validate_skeleton(&obj.id).ok(),
             })
         }
         SceneObjectKind::Bone => InspectorDetail::Bone(InspectorBone {
@@ -261,6 +323,38 @@ fn build_detail(graph: &SceneGraph, obj: &SceneObject) -> InspectorDetail {
             rotation: obj.transform.rotation,
             scale: obj.transform.scale,
             locked: obj.locked,
+            display_name: obj
+                .metadata
+                .get("display_name")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            translation_locked: obj
+                .metadata
+                .get("translation_locked")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+            rotation_locked: obj
+                .metadata
+                .get("rotation_locked")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+            scale_locked: obj
+                .metadata
+                .get("scale_locked")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+            mirror_bone: obj
+                .metadata
+                .get("mirror_bone")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            available_mirror_bones: bone_choices(
+                &graph
+                    .list_bones()
+                    .into_iter()
+                    .filter(|bone| bone.id != obj.id)
+                    .collect::<Vec<_>>(),
+            ),
         }),
         SceneObjectKind::Material => InspectorDetail::Material(InspectorMaterial {
             id: obj.id.as_str().to_string(),
@@ -295,6 +389,21 @@ fn build_detail(graph: &SceneGraph, obj: &SceneObject) -> InspectorDetail {
                 .map(|v| v as u32),
             looping: obj.metadata.get("looping").and_then(|v| v.as_bool()),
         }),
+        SceneObjectKind::BlendshapeSet => InspectorDetail::BlendshapeSet(InspectorBlendshapeSet {
+            id: obj.id.as_str().to_string(),
+            current_preset: obj
+                .metadata
+                .get("expression")
+                .and_then(|v| v.as_str())
+                .unwrap_or("neutral")
+                .to_string(),
+            blend_weight: obj
+                .metadata
+                .get("blend_weight")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+                .unwrap_or(1.0),
+        }),
         SceneObjectKind::Camera => InspectorDetail::Camera(basic(obj, "camera")),
         SceneObjectKind::Light => InspectorDetail::Light(basic(obj, "light")),
         _ => InspectorDetail::Other(basic(obj, kind_label(obj.kind))),
@@ -311,6 +420,42 @@ fn basic(obj: &SceneObject, kind: &str) -> InspectorBasic {
         scale: obj.transform.scale,
         visible: obj.visible,
         locked: obj.locked,
+    }
+}
+
+fn bone_choices(bones: &[&SceneObject]) -> Vec<InspectorBoneChoice> {
+    bones
+        .iter()
+        .map(|bone| InspectorBoneChoice {
+            id: bone.id.as_str().to_string(),
+            label: bone
+                .metadata
+                .get("display_name")
+                .and_then(|value| value.as_str())
+                .unwrap_or(&bone.name)
+                .to_string(),
+        })
+        .collect()
+}
+
+fn build_attachment_point(_graph: &SceneGraph, object: &SceneObject) -> InspectorAttachmentPoint {
+    let compatible_slots = object
+        .metadata
+        .get("compatible_slots")
+        .and_then(|value| serde_json::from_value::<Vec<Slot>>(value.clone()).ok())
+        .unwrap_or_default();
+    InspectorAttachmentPoint {
+        id: object.id.as_str().to_string(),
+        name: object.name.clone(),
+        bone_id: object
+            .parent
+            .as_ref()
+            .map(|id| id.as_str().to_string())
+            .unwrap_or_default(),
+        translation: object.transform.translation,
+        rotation: object.transform.rotation,
+        scale: object.transform.scale,
+        compatible_slots,
     }
 }
 
@@ -435,5 +580,33 @@ mod tests {
         assert_eq!(status.active.as_deref(), Some("avatar_001"));
         assert_eq!(status.selected_count, 1);
         assert!(matches!(status.detail, Some(InspectorDetail::Avatar(_))));
+    }
+
+    #[test]
+    fn bone_detail_picks_up_metadata() {
+        let mut graph = SceneGraph::new();
+        let mut bone = obj("bone_head", "head", SceneObjectKind::Bone, None);
+        bone.metadata
+            .insert("display_name".into(), serde_json::json!("Head Bone"));
+        bone.metadata
+            .insert("translation_locked".into(), serde_json::json!(true));
+        bone.metadata
+            .insert("mirror_bone".into(), serde_json::json!("bone_head_r"));
+        graph.insert(bone).unwrap();
+        graph
+            .insert(obj("bone_head_r", "head_r", SceneObjectKind::Bone, None))
+            .unwrap();
+        let mut sel = SceneSelection::default();
+        sel.set_objects([SceneId::new("bone_head").unwrap()]);
+        let status = build_inspector_status(&graph, &sel, "");
+        match status.detail.expect("detail") {
+            InspectorDetail::Bone(bone) => {
+                assert_eq!(bone.display_name.as_deref(), Some("Head Bone"));
+                assert!(bone.translation_locked);
+                assert_eq!(bone.mirror_bone.as_deref(), Some("bone_head_r"));
+                assert_eq!(bone.available_mirror_bones.len(), 1);
+            }
+            other => panic!("expected bone detail, got {other:?}"),
+        }
     }
 }

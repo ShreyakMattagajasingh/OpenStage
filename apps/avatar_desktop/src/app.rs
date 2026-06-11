@@ -14,18 +14,22 @@
 //!      mode, single-instance in static mode).
 //!   4. `renderer.render(|fc| scene.draw + debug_lines + egui paint)`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use animation::{AnimationClip, AnimationPlayer, Pose, Skeleton, SkinningPalette};
-use assets::{AssetMeta, Catalog};
+use assets::{search_assets, AssetMeta, AssetQuery, Catalog};
 use avatar::{new_character_id, Avatar, AvatarSave, CharacterStore, Expression, Slot};
 use commands::{
-    AvatarEquipAssetPayload, CommandEnvelope, CommandError, CommandPayload, CommandRouter,
-    CommandRuntime, CommandSource, MaterialSetColorPayload, MaterialTarget, SelectionSetPayload,
-    ValidationResult,
+    AnimationCreateClipPayload, AnimationDeleteClipPayload, AnimationDeleteKeyframePayload,
+    AnimationInsertKeyframePayload, AnimationSetActiveClipPayload, AvatarEquipAssetPayload,
+    CommandEnvelope, CommandError, CommandPayload, CommandRouter, CommandRuntime, CommandSource,
+    DryRunBatchReport, ExpressionApplyPresetPayload, ExpressionSetBlendWeightPayload,
+    HistoryExportOptions, MaterialSetColorPayload, MaterialTarget, MeshGeneratePayload,
+    MeshMoveVertexPayload, MeshMoveVerticesPayload, PoseApplyPayload, PoseResetPayload,
+    PredictedChange, SelectionSetPayload, ValidationResult,
 };
 use egui_notify::{Anchor, Toast, ToastLevel, Toasts};
 use engine_core::{resolve_paths, Config, FrameClock, FrameSample, FrameStats, ResolvedPaths};
@@ -33,7 +37,7 @@ use export::{
     png::{self, ExportView, PngExportOptions},
     video::{self, GifExportOptions},
 };
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use image::DynamicImage;
 use renderer::camera::ORBIT_SENS;
 use renderer::mesh::Vertex;
@@ -45,11 +49,21 @@ use scene::{SceneGraph, SceneId, SceneObject, SceneObjectKind, SceneSelection};
 use serde_json::json;
 use tracing::{debug, error, info, warn};
 use ui::{
-    asset_categories_for, draw_mode_bar, draw_side_panel, EditorCategory, EditorMode,
-    EquippedSlotRow, SavedCharacterRow, SidePanelAction, SidePanelStatus,
+    asset_categories_for, draw_mode_bar, draw_side_panel, AiProposalCommandRow, EditorCategory,
+    EditorMode, EquippedSlotRow, SavedCharacterRow, SidePanelAction, SidePanelStatus,
 };
 
+use crate::ai_chat::{self, AiChat, AiProvider};
+use crate::ai_contract::{self, LiveContext};
+use crate::ai_proposal::{self, AiCommandProposal, AiResponseKind, ParsedAiResponse};
+use crate::clip_io::{self, SavedClip};
 use crate::face_textures;
+use crate::pose_io::{self, BoneOverrideEntry, SavedPose};
+use crate::project::{
+    self as project_format, ProjectAvatarState, ProjectBoneMetadata, ProjectClip, ProjectClipTrack,
+    ProjectEquippedSlot, ProjectExportSettings, ProjectFileV1, ProjectKeyframe,
+    ProjectObjectOverride, ProjectPose, ProjectSkeletonState,
+};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
@@ -83,6 +97,10 @@ impl MouseState {
 
 const TARGET_HEIGHT_M: f32 = 1.6;
 
+/// Stage 36 — cursor must be within this many viewport pixels of a vertex's
+/// screen projection to pick it in Mesh Edit mode.
+const MESH_EDIT_PICK_RADIUS_PX: f32 = 14.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupMode {
     Interactive,
@@ -100,6 +118,16 @@ pub struct StartupOptions {
     /// Freeze animation + use stable output filenames so QA captures are
     /// reproducible. Wired in Phase 16.
     pub deterministic: bool,
+    /// Stage 28: path to a `.openstage-script.json` to execute on startup.
+    pub script_path: Option<String>,
+    /// Stage 28: when true, dry-run the script instead of executing it.
+    pub script_dry_run: bool,
+    /// Stage 28: write the script run report to this path and exit.
+    pub script_report_path: Option<String>,
+    /// Stage 30: open this project file on startup.
+    pub project_path: Option<String>,
+    /// Stage 30: validate this project file and exit (no window shown).
+    pub project_validate_path: Option<String>,
 }
 
 impl Default for StartupOptions {
@@ -110,6 +138,11 @@ impl Default for StartupOptions {
             show_perf: false,
             vsync: true,
             deterministic: false,
+            script_path: None,
+            script_dry_run: false,
+            script_report_path: None,
+            project_path: None,
+            project_validate_path: None,
         }
     }
 }
@@ -226,7 +259,16 @@ pub struct AnimationSnapshot {
     looping: bool,
 }
 
+/// In-progress vertex drag in Mesh Edit mode (Stage 36).
+#[derive(Debug, Clone, Copy)]
+struct MeshDragState {
+    vertex: u32,
+    cursor_start: [f32; 2],
+    original_local: [f32; 3],
+}
+
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AppSnapshot {
     Avatar {
         avatar: Avatar,
@@ -235,12 +277,22 @@ pub enum AppSnapshot {
         animation: AnimationSnapshot,
         selection: SceneSelection,
         object_overrides: HashMap<String, ObjectRuntimeOverrides>,
+        bone_metadata: HashMap<String, BoneRigMetadata>,
+        attachment_points: BTreeMap<String, AttachmentPointRuntime>,
+        active_pose_id: Option<String>,
+        saved_clips: Vec<SavedClip>,
+        active_clip_id: Option<String>,
+        expression_blend_weight: f32,
+        editable_mesh: crate::mesh_edit::EditableMesh,
     },
     Static {
         asset_id: Option<String>,
         label: String,
         selection: SceneSelection,
         object_overrides: HashMap<String, ObjectRuntimeOverrides>,
+        bone_metadata: HashMap<String, BoneRigMetadata>,
+        attachment_points: BTreeMap<String, AttachmentPointRuntime>,
+        editable_mesh: crate::mesh_edit::EditableMesh,
     },
 }
 
@@ -296,6 +348,24 @@ impl ObjectRuntimeOverrides {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoneRigMetadata {
+    display_name: Option<String>,
+    translation_locked: bool,
+    rotation_locked: bool,
+    scale_locked: bool,
+    mirror_bone_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttachmentPointRuntime {
+    id: String,
+    bone_id: String,
+    name: String,
+    local_transform: scene::SceneTransform,
+    compatible_slots: Vec<Slot>,
+}
+
 pub struct App {
     startup_mode: StartupMode,
     perf_target_frames: usize,
@@ -346,6 +416,27 @@ pub struct App {
     catalog: Option<Catalog>,
     current_assets: Vec<AssetMeta>,
     last_queried_category: Option<EditorCategory>,
+    asset_search_query: String,
+    asset_search_compatible_only: bool,
+    loaded_script: Option<commands::CommandScript>,
+    last_script_report: Option<commands::ScriptRunReport>,
+    startup_script_path: Option<String>,
+    startup_script_dry_run: bool,
+    startup_script_report_path: Option<String>,
+    /// Stage 30: path of the currently open project file (None = unsaved).
+    current_project_path: Option<PathBuf>,
+    startup_project_path: Option<String>,
+    startup_project_validate_path: Option<String>,
+    /// Stage 31: inbuilt AI chat state.
+    ai_chat: AiChat,
+    /// Stage 32: last parsed AI response, including any structured proposal.
+    ai_response: Option<ParsedAiResponse>,
+    /// Stage 32: dry-run analysis for the active AI proposal.
+    ai_proposal_dry_run: Option<DryRunBatchReport>,
+    /// Stage 31: selected AI provider (matches config.editor.ai_provider).
+    ai_provider: AiProvider,
+    /// Stage 31: session-only API key (not persisted to disk).
+    ai_api_key: String,
 
     camera: OrbitCamera,
     light: Light,
@@ -361,9 +452,41 @@ pub struct App {
     scene_graph: SceneGraph,
     scene_selection: SceneSelection,
     object_overrides: HashMap<String, ObjectRuntimeOverrides>,
+    bone_metadata: HashMap<String, BoneRigMetadata>,
+    attachment_points: BTreeMap<String, AttachmentPointRuntime>,
+    collapsed_bones: BTreeSet<String>,
     inspector_filter: String,
     tool_state: ui::ToolState,
     command_counter: u64,
+    attachment_counter: u64,
+    saved_poses: Vec<SavedPose>,
+    active_pose_id: Option<String>,
+    saved_clips: Vec<SavedClip>,
+    active_clip_id: Option<String>,
+    authored_playback_clip: Option<animation::AnimationClip>,
+    expression_blend_weight: f32,
+    /// Stage 36 — CPU-side editable copy of the loaded mesh (Mesh Edit mode).
+    editable_mesh: crate::mesh_edit::EditableMesh,
+    /// Stage 37 — per-vertex UVs + base-colour texture of the loaded body, kept
+    /// so the AI can recognise visual mesh parts (BEAK/BODY/EYE…). Parallel to
+    /// `editable_mesh.positions`. Empty/None when no textured body is loaded.
+    mesh_uvs: Vec<[f32; 2]>,
+    mesh_texture: Option<image::DynamicImage>,
+    /// Stage 36 — projection state cached each frame so the mouse handler can
+    /// pick/drag vertices (model matrix, camera view-proj, viewport in px).
+    mesh_edit_view_proj: Option<Mat4>,
+    mesh_edit_model: Option<Mat4>,
+    mesh_edit_viewport: [f32; 4],
+    mesh_edit_drag: Option<MeshDragState>,
+    /// Proportional sculpt brush radius as a fraction (0..1) of the mesh's
+    /// bounding-box diagonal. 0 = single-vertex editing.
+    mesh_edit_brush_frac: f32,
+    /// Stage 36 — count of vertex moves applied this session (for agent capture).
+    mesh_edits_applied: usize,
+    /// AI mesh generation — background response slot (kept separate from chat so
+    /// the geometry JSON doesn't land in the conversation) + loading flag.
+    mesh_gen_pending: Option<ai_chat::PendingSlot>,
+    mesh_gen_loading: bool,
 
     // egui-wgpu pieces. Lazily constructed alongside the renderer because
     // egui_wgpu::Renderer needs the wgpu Device + surface format.
@@ -382,7 +505,7 @@ impl App {
             "resolved runtime paths"
         );
         let cfg_path = paths.settings();
-        let config = Config::load_or_default(&cfg_path)
+        let mut config = Config::load_or_default(&cfg_path)
             .map_err(|e| anyhow::anyhow!("loading {}: {e}", cfg_path.display()))?;
         info!(
             title = %config.window.title,
@@ -398,11 +521,32 @@ impl App {
         egui_extras::install_image_loaders(&egui_ctx);
 
         let character_store = CharacterStore::new(paths.characters_dir());
+        let saved_poses = pose_io::load_poses(&paths.user_data.join("poses"));
+        let saved_clips = clip_io::load_clips(&paths.user_data.join("clips"));
         let mut clock = FrameClock::new();
         if options.deterministic {
             clock.pin_dt(std::time::Duration::from_secs_f32(1.0 / 60.0));
         }
         let current_mode = config.editor.last_mode;
+
+        // Stage 0 — seed the AI key + provider from the environment (loaded from
+        // `.env` at startup). Key stays in memory only; we do persist the chosen
+        // provider/model to config so the UI label reflects the active provider.
+        let (env_provider, env_api_key) = match ai_chat::provider_key_from_env() {
+            Some((provider, key)) => {
+                config.editor.ai_provider = match provider {
+                    AiProvider::OpenAi => "openai".to_string(),
+                    AiProvider::Anthropic => "anthropic".to_string(),
+                };
+                if config.editor.ai_model.is_empty() {
+                    config.editor.ai_model = provider.default_model().to_string();
+                }
+                tracing::info!(provider = provider.label(), "AI key loaded from environment");
+                (provider, key)
+            }
+            None => (AiProvider::default(), String::new()),
+        };
+
         Ok(Self {
             startup_mode: options.mode,
             perf_target_frames: options.perf_frames,
@@ -437,6 +581,21 @@ impl App {
             catalog: None,
             current_assets: Vec::new(),
             last_queried_category: None,
+            asset_search_query: String::new(),
+            asset_search_compatible_only: false,
+            loaded_script: None,
+            last_script_report: None,
+            startup_script_path: options.script_path.clone(),
+            startup_script_dry_run: options.script_dry_run,
+            startup_script_report_path: options.script_report_path.clone(),
+            current_project_path: None,
+            startup_project_path: options.project_path.clone(),
+            startup_project_validate_path: options.project_validate_path.clone(),
+            ai_chat: AiChat::default(),
+            ai_response: None,
+            ai_proposal_dry_run: None,
+            ai_provider: env_provider,
+            ai_api_key: env_api_key,
             camera: OrbitCamera::new(initial_aspect),
             light: Light::default(),
             mouse: MouseState::default(),
@@ -456,9 +615,30 @@ impl App {
             scene_graph: SceneGraph::new(),
             scene_selection: SceneSelection::default(),
             object_overrides: HashMap::new(),
+            bone_metadata: HashMap::new(),
+            attachment_points: BTreeMap::new(),
+            collapsed_bones: BTreeSet::new(),
             inspector_filter: String::new(),
             tool_state: ui::ToolState::default(),
             command_counter: 0,
+            attachment_counter: 0,
+            saved_poses,
+            active_pose_id: None,
+            saved_clips,
+            active_clip_id: None,
+            authored_playback_clip: None,
+            expression_blend_weight: 1.0,
+            editable_mesh: crate::mesh_edit::EditableMesh::default(),
+            mesh_uvs: Vec::new(),
+            mesh_texture: None,
+            mesh_edit_view_proj: None,
+            mesh_edit_model: None,
+            mesh_edit_viewport: [0.0; 4],
+            mesh_edit_drag: None,
+            mesh_edit_brush_frac: 0.15,
+            mesh_edits_applied: 0,
+            mesh_gen_pending: None,
+            mesh_gen_loading: false,
             egui_ctx,
             egui_state: None,
             egui_renderer: None,
@@ -701,6 +881,13 @@ impl App {
                 },
                 selection: self.scene_selection.clone(),
                 object_overrides: self.object_overrides.clone(),
+                bone_metadata: self.bone_metadata.clone(),
+                attachment_points: self.attachment_points.clone(),
+                active_pose_id: self.active_pose_id.clone(),
+                saved_clips: self.saved_clips.clone(),
+                active_clip_id: self.active_clip_id.clone(),
+                expression_blend_weight: self.expression_blend_weight,
+                editable_mesh: self.editable_mesh.clone(),
             }
         } else {
             AppSnapshot::Static {
@@ -708,6 +895,9 @@ impl App {
                 label: self.static_label.clone(),
                 selection: self.scene_selection.clone(),
                 object_overrides: self.object_overrides.clone(),
+                bone_metadata: self.bone_metadata.clone(),
+                attachment_points: self.attachment_points.clone(),
+                editable_mesh: self.editable_mesh.clone(),
             }
         }
     }
@@ -731,6 +921,13 @@ impl App {
                 animation,
                 selection,
                 object_overrides,
+                bone_metadata,
+                attachment_points,
+                active_pose_id,
+                saved_clips,
+                active_clip_id,
+                expression_blend_weight,
+                editable_mesh,
             } => {
                 if let Some(body) = avatar.equipped(Slot::Body).map(str::to_owned) {
                     self.load_asset_by_id(&body);
@@ -771,7 +968,16 @@ impl App {
                 } else {
                     self.reset_to_cube();
                 }
+                self.bone_metadata = bone_metadata;
+                self.attachment_points = attachment_points;
                 self.object_overrides = object_overrides;
+                self.active_pose_id = active_pose_id;
+                self.saved_clips = saved_clips;
+                self.active_clip_id = active_clip_id.clone();
+                self.expression_blend_weight = expression_blend_weight;
+                self.recompute_authored_playback_clip();
+                self.reblend_face_texture();
+                self.restore_editable_mesh(editable_mesh);
                 self.apply_scene_selection(selection);
             }
             AppSnapshot::Static {
@@ -779,6 +985,9 @@ impl App {
                 label,
                 selection,
                 object_overrides,
+                bone_metadata,
+                attachment_points,
+                editable_mesh,
             } => {
                 if let Some(id) = asset_id {
                     self.load_asset_by_id(&id);
@@ -787,12 +996,211 @@ impl App {
                     self.static_label = label;
                     self.panel_status.current_mesh_label = self.static_label.clone();
                 }
+                self.bone_metadata = bone_metadata;
+                self.attachment_points = attachment_points;
                 self.object_overrides = object_overrides;
+                self.restore_editable_mesh(editable_mesh);
                 self.apply_scene_selection(selection);
             }
         }
         self.refresh_history_status();
         self.sync_scene_graph();
+    }
+
+    /// Apply a snapshotted editable mesh (undo/redo) and push the positions to
+    /// the GPU so the deform is visible.
+    fn restore_editable_mesh(&mut self, mesh: crate::mesh_edit::EditableMesh) {
+        self.editable_mesh = mesh;
+        self.upload_editable_mesh_positions();
+    }
+
+    /// Re-upload the editable mesh's positions to the GPU vertex buffer so the
+    /// deform is visible. No-op when headless (no renderer) or empty.
+    fn upload_editable_mesh_positions(&mut self) {
+        let App {
+            editable_mesh,
+            renderer,
+            equipped_slots,
+            static_mesh,
+            ..
+        } = self;
+        if editable_mesh.positions.is_empty() {
+            return;
+        }
+        let Some(renderer) = renderer.as_ref() else {
+            return;
+        };
+        let queue = &renderer.gpu.queue;
+        let positions = &editable_mesh.positions;
+        if let Some(rt) = equipped_slots.get_mut(&Slot::Body) {
+            rt.mesh.update_positions(queue, positions);
+        } else if let Some(mesh) = static_mesh.as_mut() {
+            mesh.update_positions(queue, positions);
+        }
+    }
+
+    /// Upload a one-off positions array (used for live drag preview without
+    /// mutating the canonical `editable_mesh`).
+    fn preview_mesh_positions(&mut self, positions: &[[f32; 3]]) {
+        let App {
+            renderer,
+            equipped_slots,
+            static_mesh,
+            ..
+        } = self;
+        let Some(renderer) = renderer.as_ref() else {
+            return;
+        };
+        let queue = &renderer.gpu.queue;
+        if let Some(rt) = equipped_slots.get_mut(&Slot::Body) {
+            rt.mesh.update_positions(queue, positions);
+        } else if let Some(mesh) = static_mesh.as_mut() {
+            mesh.update_positions(queue, positions);
+        }
+    }
+
+    /// Project every editable-mesh vertex to viewport-relative screen pixels
+    /// using the projection state cached during the last frame.
+    fn mesh_edit_screen_positions(&self) -> Vec<Option<[f32; 2]>> {
+        let (Some(vp), Some(model)) = (self.mesh_edit_view_proj, self.mesh_edit_model) else {
+            return Vec::new();
+        };
+        let mvp = vp * model;
+        let [_, _, vw, vh] = self.mesh_edit_viewport;
+        if vw <= 0.0 || vh <= 0.0 {
+            return Vec::new();
+        }
+        self.editable_mesh
+            .positions
+            .iter()
+            .map(|p| crate::mesh_edit::project_to_screen(*p, mvp, [vw, vh]))
+            .collect()
+    }
+
+    /// Convert a window-space cursor to viewport-relative pixels.
+    fn mesh_edit_cursor_vp(&self, cursor: [f64; 2]) -> [f32; 2] {
+        let [vx, vy, _, _] = self.mesh_edit_viewport;
+        [cursor[0] as f32 - vx, cursor[1] as f32 - vy]
+    }
+
+    /// Pick the nearest editable-mesh vertex to the cursor, if within range.
+    fn mesh_edit_pick(&self, cursor: [f64; 2]) -> Option<usize> {
+        let screen = self.mesh_edit_screen_positions();
+        if screen.is_empty() {
+            return None;
+        }
+        let c = self.mesh_edit_cursor_vp(cursor);
+        crate::mesh_edit::pick_nearest_vertex(c, &screen, MESH_EDIT_PICK_RADIUS_PX)
+    }
+
+    /// Begin a vertex drag if the cursor is over a vertex. Returns `true` when a
+    /// vertex was grabbed (so the caller can suppress camera orbit).
+    fn mesh_edit_begin_drag(&mut self, cursor: [f64; 2]) -> bool {
+        let Some(idx) = self.mesh_edit_pick(cursor) else {
+            return false;
+        };
+        let original = self.editable_mesh.positions[idx];
+        self.editable_mesh.selected_vertex = Some(idx as u32);
+        self.mesh_edit_drag = Some(MeshDragState {
+            vertex: idx as u32,
+            cursor_start: self.mesh_edit_cursor_vp(cursor),
+            original_local: original,
+        });
+        true
+    }
+
+    /// World→local new position of the dragged vertex for the current cursor.
+    fn mesh_edit_drag_new_local(
+        &self,
+        drag: MeshDragState,
+        cursor: [f64; 2],
+    ) -> Option<[f32; 3]> {
+        let (vp, model) = (self.mesh_edit_view_proj?, self.mesh_edit_model?);
+        let [_, _, vw, vh] = self.mesh_edit_viewport;
+        let anchor_world = model.transform_point3(Vec3::from(drag.original_local));
+        let cursor_now = self.mesh_edit_cursor_vp(cursor);
+        let world_delta = crate::mesh_edit::drag_delta_world(
+            drag.cursor_start,
+            cursor_now,
+            anchor_world.to_array(),
+            vp,
+            vp.inverse(),
+            [vw, vh],
+        );
+        // Convert the world-space delta back to the mesh's local space.
+        let inv_linear = Mat3::from_mat4(model).inverse();
+        let local_delta = inv_linear * Vec3::from(world_delta);
+        Some((Vec3::from(drag.original_local) + local_delta).to_array())
+    }
+
+    /// Affected `(index, new_position)` for the current drag, applying the
+    /// proportional brush so a whole region follows the anchor (fatter/thinner).
+    fn mesh_edit_proportional_moves(
+        &self,
+        drag: MeshDragState,
+        cursor: [f64; 2],
+    ) -> Vec<(u32, [f32; 3])> {
+        let Some(new_local) = self.mesh_edit_drag_new_local(drag, cursor) else {
+            return Vec::new();
+        };
+        let orig = drag.original_local;
+        let local_delta = [
+            new_local[0] - orig[0],
+            new_local[1] - orig[1],
+            new_local[2] - orig[2],
+        ];
+        let radius = self.mesh_edit_brush_frac
+            * crate::mesh_edit::bbox_diagonal(&self.editable_mesh.positions);
+        crate::mesh_edit::proportional_offsets(
+            &self.editable_mesh.positions,
+            drag.vertex as usize,
+            local_delta,
+            radius,
+        )
+    }
+
+    /// Live-preview the drag (visual only — canonical mesh unchanged).
+    fn mesh_edit_update_drag(&mut self, cursor: [f64; 2]) {
+        let Some(drag) = self.mesh_edit_drag else {
+            return;
+        };
+        let moves = self.mesh_edit_proportional_moves(drag, cursor);
+        if moves.is_empty() {
+            return;
+        }
+        let mut preview = self.editable_mesh.positions.clone();
+        for (idx, pos) in &moves {
+            if let Some(slot) = preview.get_mut(*idx as usize) {
+                *slot = *pos;
+            }
+        }
+        self.preview_mesh_positions(&preview);
+    }
+
+    /// Finish a drag: emit an undoable proportional move command, or restore the
+    /// canonical positions if it was just a click (no movement).
+    fn mesh_edit_end_drag(&mut self, cursor: [f64; 2]) {
+        let Some(drag) = self.mesh_edit_drag.take() else {
+            return;
+        };
+        let moves = self.mesh_edit_proportional_moves(drag, cursor);
+        // A click (no movement) leaves the anchor at its original spot.
+        let moved = moves
+            .iter()
+            .any(|(idx, pos)| *idx == drag.vertex && *pos != drag.original_local);
+        if !moved {
+            self.upload_editable_mesh_positions();
+            return;
+        }
+        let (indices, new_positions): (Vec<u32>, Vec<[f32; 3]>) = moves.into_iter().unzip();
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::MeshMoveVertices(MeshMoveVerticesPayload {
+                indices,
+                new_positions,
+            }),
+        );
+        let _ = self.execute_command(env);
     }
 
     fn next_command_id(&mut self) -> String {
@@ -996,6 +1404,33 @@ impl App {
         }
     }
 
+    fn bone_metadata(&self, bone_id: &str) -> Option<&BoneRigMetadata> {
+        self.bone_metadata.get(bone_id)
+    }
+
+    fn seed_default_collapsed_bones(&mut self) {
+        self.collapsed_bones.clear();
+        if self.skeleton.is_some() {
+            self.collapsed_bones.insert("bone_chest".to_string());
+        }
+    }
+
+    fn next_attachment_id(&mut self) -> String {
+        self.attachment_counter = self.attachment_counter.wrapping_add(1);
+        format!("attach_{:03}", self.attachment_counter)
+    }
+
+    fn skeleton_validation_report(&self) -> Option<scene::SkeletonValidationReport> {
+        let skeleton_id = SceneId::new("skeleton_avatar_001").ok()?;
+        self.scene_graph.validate_skeleton(&skeleton_id).ok()
+    }
+
+    fn skeleton_validation_json(&mut self) -> serde_json::Result<String> {
+        self.sync_scene_graph();
+        let report = self.skeleton_validation_report().unwrap_or_default();
+        serde_json::to_string_pretty(&report)
+    }
+
     fn bone_index_from_object_id(&self, object_id: &str) -> Option<usize> {
         let skeleton = self.skeleton.as_ref()?;
         object_id
@@ -1012,11 +1447,9 @@ impl App {
         let bone = &skeleton.bones[bone_index];
         let (bind_scale, bind_rotation, bind_translation) =
             bone.local_bind_transform.to_scale_rotation_translation();
-        if let Some(pose) = self
-            .animation_player
-            .as_ref()
-            .and_then(|player| player.sample_pose(&self.animation_clips, skeleton.bones.len()))
-        {
+        if let Some(pose) = self.animation_player.as_ref().and_then(|player| {
+            player.sample_pose(self.active_animation_clips(), skeleton.bones.len())
+        }) {
             scene::SceneTransform {
                 translation: pose.translations[bone_index]
                     .unwrap_or(bind_translation)
@@ -1173,7 +1606,8 @@ impl App {
                 )?
                 .with_parent("avatar_001")?
                 .with_asset_id(face.asset_id.clone())
-                .with_metadata("expression", json!(self.avatar.expression.as_save_str()));
+                .with_metadata("expression", json!(self.avatar.expression.as_save_str()))
+                .with_metadata("blend_weight", json!(self.expression_blend_weight));
                 face.transform =
                     self.effective_scene_transform("blendshape_face_001", face.transform);
                 face.visible = self.effective_visibility("blendshape_face_001", face.visible);
@@ -1253,10 +1687,9 @@ impl App {
         graph: &mut SceneGraph,
         skeleton: &Skeleton,
     ) -> Result<(), scene::SceneError> {
-        let sampled_pose = self
-            .animation_player
-            .as_ref()
-            .and_then(|player| player.sample_pose(&self.animation_clips, skeleton.bones.len()));
+        let sampled_pose = self.animation_player.as_ref().and_then(|player| {
+            player.sample_pose(self.active_animation_clips(), skeleton.bones.len())
+        });
         let mut skeleton_object = SceneObject::new(
             "skeleton_avatar_001",
             &skeleton.name,
@@ -1299,10 +1732,39 @@ impl App {
                     "inverse_bind_matrix",
                     json!(bone.inverse_bind_matrix.to_cols_array()),
                 );
+            if let Some(meta) = self.bone_metadata.get(&id) {
+                if let Some(display_name) = meta.display_name.as_ref() {
+                    bone_object =
+                        bone_object.with_metadata("display_name", json!(display_name.clone()));
+                }
+                bone_object = bone_object
+                    .with_metadata("translation_locked", json!(meta.translation_locked))
+                    .with_metadata("rotation_locked", json!(meta.rotation_locked))
+                    .with_metadata("scale_locked", json!(meta.scale_locked));
+                if let Some(mirror_bone_id) = meta.mirror_bone_id.as_ref() {
+                    bone_object =
+                        bone_object.with_metadata("mirror_bone", json!(mirror_bone_id.clone()));
+                }
+            }
             bone_object.transform = self.effective_scene_transform(&id, base_transform);
             bone_object.visible = self.effective_visibility(&id, bone_object.visible);
             bone_object.locked = self.effective_locked(&id, bone_object.locked);
             graph.insert(bone_object)?;
+        }
+        for attachment in self.attachment_points.values() {
+            let mut object = SceneObject::new(
+                attachment.id.as_str(),
+                &attachment.name,
+                SceneObjectKind::AttachmentPoint,
+            )?
+            .with_parent(attachment.bone_id.as_str())?
+            .with_metadata("compatible_slots", json!(attachment.compatible_slots))
+            .with_metadata("bone_id", json!(attachment.bone_id.clone()));
+            object.transform =
+                self.effective_scene_transform(&attachment.id, attachment.local_transform);
+            object.visible = self.effective_visibility(&attachment.id, object.visible);
+            object.locked = self.effective_locked(&attachment.id, object.locked);
+            graph.insert(object)?;
         }
         Ok(())
     }
@@ -1329,6 +1791,491 @@ impl App {
             "current_mode": self.current_mode,
             "available_modes": ui::EditorMode::ALL,
         }))
+    }
+
+    pub fn poses_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(&json!({
+            "saved_poses": self.saved_poses,
+            "active_pose_id": self.active_pose_id,
+        }))
+    }
+
+    pub fn animations_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(&json!({
+            "saved_clips": self.saved_clips,
+            "active_clip_id": self.active_clip_id,
+        }))
+    }
+
+    pub fn expression_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(&json!({
+            "current_preset": self.avatar.expression.as_save_str(),
+            "blend_weight": self.expression_blend_weight,
+        }))
+    }
+
+    pub fn mesh_edit_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(&json!({
+            "vertex_count": self.editable_mesh.positions.len(),
+            "selected_vertex": self.editable_mesh.selected_vertex,
+            "edit_count": self.mesh_edits_applied,
+        }))
+    }
+
+    /// AI mesh generation — deterministic smoke test of the tessellate+assemble
+    /// path (no AI call): parse a fixed bird-shaped primitive list and report
+    /// the resulting geometry counts.
+    pub fn mesh_gen_json(&self) -> serde_json::Result<String> {
+        const FIXED: &str = r#"{"primitives":[
+            {"shape":"ellipsoid","part":"BODY","center":[0,1,0],"size":[1,1,1.2]},
+            {"shape":"cone","part":"BEAK","center":[1.2,1.2,0],"size":[0.5,0.3,0.3],"axis":"x"},
+            {"shape":"sphere","part":"EYE_L","center":[0.7,1.5,0.4],"radius":0.15},
+            {"shape":"sphere","part":"EYE_R","center":[0.7,1.5,-0.4],"radius":0.15}
+        ]}"#;
+        let (part_count, vertex_count, triangle_count, error) =
+            match crate::mesh_gen::parse_primitives(FIXED) {
+                Ok(prims) => {
+                    let mesh = crate::mesh_gen::assemble(&prims);
+                    (
+                        prims.len(),
+                        mesh.positions.len(),
+                        mesh.indices.len() / 3,
+                        None,
+                    )
+                }
+                Err(e) => (0, 0, 0, Some(e)),
+            };
+        serde_json::to_string_pretty(&json!({
+            "part_count": part_count,
+            "vertex_count": vertex_count,
+            "triangle_count": triangle_count,
+            "error": error,
+        }))
+    }
+
+    /// Stage 37 — analyse the rubber-duck asset's visual mesh parts without
+    /// disturbing the active scene, for deterministic agent capture. Loads the
+    /// duck GLB, runs `analyze_mesh_parts`, and serialises the result.
+    pub fn mesh_parts_json(&self) -> serde_json::Result<String> {
+        const DUCK_ASSET: &str = "body_duck_001";
+        let parts = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.find(DUCK_ASSET).ok().flatten())
+            .and_then(|meta| {
+                let path = self.paths.assets_processed().join(&meta.model);
+                let loaded = self.load_glb_resources(&path, [1.0, 1.0, 1.0, 1.0]).ok()?;
+                let (loaded, _material, _label) = loaded;
+                let character = ai_contract::detect_character(&[meta.display_name.as_str()]);
+                Some(crate::mesh_parts::analyze_mesh_parts(
+                    &loaded.cpu_positions,
+                    &loaded.cpu_uvs,
+                    loaded.base_color_image.as_ref(),
+                    character,
+                ))
+            })
+            .unwrap_or_default();
+
+        let parts_json: Vec<_> = parts
+            .iter()
+            .map(|p| {
+                json!({
+                    "role": p.role,
+                    "color": p.color,
+                    "vertex_count": p.vertex_count,
+                    "bbox_min": p.bbox_min,
+                    "bbox_max": p.bbox_max,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "asset": DUCK_ASSET,
+            "part_count": parts.len(),
+            "parts": parts_json,
+        }))
+    }
+
+    pub fn dry_run_json(&self) -> serde_json::Result<String> {
+        // Run a representative dry-run against the currently equipped expression
+        // preset (always valid in a clean state) for deterministic output.
+        let payload = CommandPayload::ExpressionApplyPreset(ExpressionApplyPresetPayload {
+            preset: self.avatar.expression.as_save_str().to_string(),
+        });
+        let env = CommandEnvelope::new(
+            "dry_run_probe",
+            "deterministic",
+            CommandSource::Test,
+            payload,
+        );
+        let Some(router) = self.command_router.as_ref() else {
+            return serde_json::to_string_pretty(&serde_json::json!({ "valid": false }));
+        };
+        let report = router.dry_run(self, &env);
+        serde_json::to_string_pretty(&serde_json::json!({
+            "command_name": report.command_name,
+            "valid": report.valid,
+            "diagnostic_count": report.diagnostics.len(),
+            "predicted_change_count": report.predicted_changes.len(),
+            "predicted_changes": report.predicted_changes.iter().map(|c| serde_json::json!({
+                "target": c.target,
+                "before": c.before,
+                "after": c.after,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Build a `ProjectFileV1` from the current app state.
+    pub fn build_project_file(&self) -> ProjectFileV1 {
+        let name = if self.current_character_name.is_empty() {
+            "Unnamed Project"
+        } else {
+            &self.current_character_name
+        };
+
+        // Collect equipped slots.
+        let mut slots: Vec<ProjectEquippedSlot> = Vec::new();
+        for slot in avatar::Slot::ALL {
+            if let Some(asset_id) = self.avatar.equipped(slot) {
+                let tint = self.equipped_slots.get(&slot).map(|r| r.tint_srgb);
+                slots.push(ProjectEquippedSlot {
+                    slot: slot_stable_name(slot).to_string(),
+                    asset_id: asset_id.to_string(),
+                    tint_srgb: tint,
+                });
+            }
+        }
+
+        let avatar = ProjectAvatarState {
+            character_name: self.current_character_name.clone(),
+            expression_preset: self.avatar.expression.as_save_str().to_string(),
+            expression_blend_weight: self.expression_blend_weight,
+            active_pose_id: self.active_pose_id.clone(),
+            active_clip_id: self.active_clip_id.clone(),
+            slots,
+        };
+
+        // Bone metadata.
+        let bone_metadata: Vec<ProjectBoneMetadata> = self
+            .bone_metadata
+            .iter()
+            .filter(|(_, m)| {
+                m.display_name.is_some()
+                    || m.translation_locked
+                    || m.rotation_locked
+                    || m.scale_locked
+                    || m.mirror_bone_id.is_some()
+            })
+            .map(|(id, m)| ProjectBoneMetadata {
+                bone_id: id.clone(),
+                display_name: m.display_name.clone(),
+                translation_locked: m.translation_locked,
+                rotation_locked: m.rotation_locked,
+                scale_locked: m.scale_locked,
+                mirror_bone_id: m.mirror_bone_id.clone(),
+            })
+            .collect();
+
+        // Attachment points.
+        let attachment_points: Vec<project_format::ProjectAttachmentPoint> = self
+            .attachment_points
+            .values()
+            .map(|ap| project_format::ProjectAttachmentPoint {
+                id: ap.id.clone(),
+                bone_id: ap.bone_id.clone(),
+                name: ap.name.clone(),
+                local_translation: ap.local_transform.translation,
+                local_rotation: ap.local_transform.rotation,
+                local_scale: ap.local_transform.scale,
+                compatible_slots: ap
+                    .compatible_slots
+                    .iter()
+                    .map(|s| slot_stable_name(*s).to_string())
+                    .collect(),
+            })
+            .collect();
+
+        let skeleton = ProjectSkeletonState {
+            bone_metadata,
+            attachment_points,
+        };
+
+        // Poses.
+        let poses: Vec<ProjectPose> = self
+            .saved_poses
+            .iter()
+            .map(|p| {
+                let overrides = p
+                    .bone_overrides
+                    .iter()
+                    .map(|(bone_id, ov)| {
+                        (
+                            bone_id.clone(),
+                            project_format::ProjectBoneOverride {
+                                translation: ov.translation,
+                                rotation: ov.rotation,
+                                scale: ov.scale,
+                            },
+                        )
+                    })
+                    .collect();
+                ProjectPose {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    created_at: p.created_at.clone(),
+                    bone_overrides: overrides,
+                }
+            })
+            .collect();
+
+        // Clips.
+        let clips: Vec<ProjectClip> = self
+            .saved_clips
+            .iter()
+            .map(|c| {
+                let tracks = c
+                    .tracks
+                    .iter()
+                    .map(|t| ProjectClipTrack {
+                        bone_id: t.bone_id.clone(),
+                        keyframes: t
+                            .keyframes
+                            .iter()
+                            .map(|kf| ProjectKeyframe {
+                                frame: kf.frame,
+                                translation: kf.translation,
+                                rotation: kf.rotation,
+                                scale: kf.scale,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                ProjectClip {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    fps: c.fps,
+                    duration_frames: c.duration_frames,
+                    looping: c.looping,
+                    tracks,
+                }
+            })
+            .collect();
+
+        // Object overrides (non-empty only).
+        let object_overrides: Vec<ProjectObjectOverride> = self
+            .object_overrides
+            .iter()
+            .filter(|(_, ov)| !ov.is_empty())
+            .map(|(id, ov)| ProjectObjectOverride {
+                object_id: id.clone(),
+                visible: ov.visible,
+                locked: ov.locked,
+                translation: ov.translation,
+                rotation: ov.rotation,
+                scale: ov.scale,
+            })
+            .collect();
+
+        let export = ProjectExportSettings {
+            export_size: self.export_options.size,
+            export_transparent: self.export_options.transparent_background,
+        };
+
+        // Asset references = union of equipped slot asset IDs.
+        let asset_references: Vec<String> = avatar::Slot::ALL
+            .iter()
+            .filter_map(|slot| self.avatar.equipped(*slot).map(|id| id.to_string()))
+            .collect();
+
+        let mut proj = ProjectFileV1::new(name);
+        proj.editor_mode = {
+            serde_json::to_value(self.current_mode)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "character".to_string())
+        };
+        proj.selection = self
+            .scene_selection
+            .selected_objects
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        proj.avatar = avatar;
+        proj.skeleton = skeleton;
+        proj.poses = poses;
+        proj.clips = clips;
+        proj.object_overrides = object_overrides;
+        proj.export = export;
+        proj.asset_references = asset_references;
+        proj
+    }
+
+    /// Compact JSON summary of the current project state for agent capture.
+    pub fn project_json(&self) -> serde_json::Result<String> {
+        let proj = self.build_project_file();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "projectVersion": proj.project_version,
+            "projectName": proj.project_name,
+            "editorMode": proj.editor_mode,
+            "avatar": {
+                "characterName": proj.avatar.character_name,
+                "expressionPreset": proj.avatar.expression_preset,
+                "expressionBlendWeight": proj.avatar.expression_blend_weight,
+                "slotCount": proj.avatar.slots.len(),
+            },
+            "poseCount": proj.poses.len(),
+            "clipCount": proj.clips.len(),
+            "assetReferences": proj.asset_references,
+        }))
+    }
+
+    pub fn asset_search_json(&self) -> serde_json::Result<String> {
+        let results: Vec<_> = self
+            .run_asset_search()
+            .iter()
+            .take(20)
+            .map(|r| {
+                json!({
+                    "id": r.asset.id,
+                    "display_name": r.asset.display_name,
+                    "score": r.score,
+                    "reason": r.breakdown.top_reason(),
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "query": self.asset_search_query,
+            "compatible_only": self.asset_search_compatible_only,
+            "results": results,
+        }))
+    }
+
+    pub fn script_run_json(&self) -> serde_json::Result<String> {
+        match &self.last_script_report {
+            Some(report) => report
+                .to_json()
+                .map_err(|e| serde_json::from_str::<()>(&e.to_string()).unwrap_err()),
+            None => serde_json::to_string_pretty(&json!({
+                "script_name": "",
+                "dry_run": false,
+                "total_steps": 0,
+                "executed_steps": 0,
+                "failed_steps": 0,
+                "halted_early": false,
+                "steps": [],
+            })),
+        }
+    }
+
+    fn handle_load_script(&mut self, path: String) {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match commands::CommandScript::from_json(&text) {
+                Ok(script) => {
+                    info!(name = %script.name, steps = script.commands.len(), "script loaded");
+                    self.loaded_script = Some(script);
+                    self.last_script_report = None;
+                }
+                Err(e) => {
+                    self.toast_error(format!("Script parse error: {e}"), 6);
+                }
+            },
+            Err(e) => {
+                self.toast_error(format!("Cannot read script '{path}': {e}"), 6);
+            }
+        }
+    }
+
+    fn handle_dry_run_script(&mut self) {
+        let Some(script) = self.loaded_script.clone() else {
+            return;
+        };
+        let Some(router) = self.command_router.as_ref() else {
+            return;
+        };
+        let report = router.dry_run_script(self, &script);
+        info!(
+            steps = report.total_steps,
+            failed = report.failed_steps,
+            "script dry-run complete"
+        );
+        self.last_script_report = Some(report);
+    }
+
+    fn handle_execute_script(&mut self) {
+        let Some(script) = self.loaded_script.clone() else {
+            return;
+        };
+        let mut router = match self.command_router.take() {
+            Some(r) => r,
+            None => return,
+        };
+        let report = router.execute_script(self, &script);
+        self.command_router = Some(router);
+        info!(
+            steps = report.total_steps,
+            failed = report.failed_steps,
+            "script execution complete"
+        );
+        self.last_script_report = Some(report);
+        self.refresh_history_status();
+    }
+
+    fn handle_export_history_as_script(&mut self) {
+        let Some(router) = self.command_router.as_ref() else {
+            return;
+        };
+        let script = router.export_history_as_script(HistoryExportOptions {
+            name: "exported_history".into(),
+            description: "Exported from Avatar Studio command history".into(),
+        });
+        let out_dir = self.paths.debug_screenshots_dir();
+        let path = out_dir.join("exported_script.json");
+        match script.to_json() {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&path, json) {
+                    self.toast_error(format!("Export failed: {e}"), 6);
+                } else {
+                    self.toast_info(format!("Script exported to {}", path.display()), 4);
+                }
+            }
+            Err(e) => {
+                self.toast_error(format!("Serialize error: {e}"), 6);
+            }
+        }
+    }
+
+    fn run_asset_search(&self) -> Vec<assets::AssetSearchResult> {
+        let all = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.all().ok())
+            .unwrap_or_default();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let body_type = if self.asset_search_compatible_only && self.panel_status.avatar_mode {
+            self.avatar.equipped(Slot::Body).map(str::to_string)
+        } else {
+            None
+        };
+        let skeleton = if self.asset_search_compatible_only {
+            self.skeleton
+                .as_ref()
+                .map(|_| animation::Skeleton::AVATAR_SKELETON_V1.to_string())
+        } else {
+            None
+        };
+        let query = AssetQuery {
+            prompt: if self.asset_search_query.is_empty() {
+                None
+            } else {
+                Some(self.asset_search_query.clone())
+            },
+            compatible_body_type: body_type,
+            compatible_skeleton: skeleton,
+            include_incompatible: !self.asset_search_compatible_only,
+            ..AssetQuery::default()
+        };
+        search_assets(&all, &query)
     }
 
     fn command_for_asset(&mut self, id: String) -> Result<CommandEnvelope, String> {
@@ -1382,6 +2329,10 @@ impl App {
         self.static_material = Some(material);
         self.static_label = label;
         self.static_asset_id = None;
+        // Callers control `editable_mesh`: real static GLBs (e.g. duck) set it
+        // from their cpu data BEFORE calling this; `reset_to_cube` clears it
+        // afterwards. We don't touch it here.
+        self.mesh_edit_drag = None;
 
         // Drop avatar-mode state.
         self.equipped_slots.clear();
@@ -1392,6 +2343,10 @@ impl App {
         self.face_images.clear();
         self.avatar.clear_all();
         self.object_overrides.clear();
+        self.bone_metadata.clear();
+        self.attachment_points.clear();
+        self.collapsed_bones.clear();
+        self.attachment_counter = 0;
         self.current_character_id = None;
         self.current_character_name = "Avatar".to_string();
         self.equipped_rows_dirty = true;
@@ -1491,12 +2446,21 @@ impl App {
             .map(|clip| clip.duration)
             .unwrap_or(0.0);
 
+        self.editable_mesh
+            .set_geometry(loaded.cpu_positions, loaded.cpu_indices);
+        self.mesh_uvs = loaded.cpu_uvs;
+        self.mesh_texture = loaded.base_color_image.clone();
+        self.mesh_edit_drag = None;
         self.skeleton = loaded.skeleton;
         self.animation_clips = loaded.animation_clips;
         self.animation_player = has_animation.then(AnimationPlayer::new_autoplay);
 
         self.avatar.clear_all();
         self.object_overrides.clear();
+        self.bone_metadata.clear();
+        self.attachment_points.clear();
+        self.collapsed_bones.clear();
+        self.attachment_counter = 0;
         self.current_character_id = None;
         self.current_character_name = label.clone();
         self.avatar.body_type = body_type;
@@ -1534,6 +2498,7 @@ impl App {
             let expr = self.avatar.expression;
             self.face_runtime = self.build_face_runtime(head_idx, head_world, bone_count, expr);
         }
+        self.seed_default_collapsed_bones();
         let has_face = self.face_runtime.is_some();
         let current_expression = self.avatar.expression;
 
@@ -1756,6 +2721,41 @@ impl App {
         );
     }
 
+    /// Upload an already-blended image directly to the face quad texture.
+    fn apply_face_texture_image(&mut self, img: &image::DynamicImage) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let Some(scene) = self.scene.as_ref() else {
+            return;
+        };
+        let Some(rt) = self.face_runtime.as_mut() else {
+            return;
+        };
+        let texture =
+            Texture::from_dynamic_image(&renderer.gpu.device, &renderer.gpu.queue, img, "face");
+        scene.rebuild_material_with_texture(
+            &renderer.gpu.device,
+            &mut rt.material,
+            texture,
+            "face",
+        );
+    }
+
+    /// Recompute the blended face texture from `expression_blend_weight` and upload it.
+    fn reblend_face_texture(&mut self) {
+        let Some(neutral) = self.face_images.get(&Expression::Neutral).cloned() else {
+            return;
+        };
+        let expr = self.avatar.expression;
+        let Some(target) = self.face_images.get(&expr).cloned() else {
+            return;
+        };
+        let blended =
+            face_textures::blend_face_images(&neutral, &target, self.expression_blend_weight);
+        self.apply_face_texture_image(&blended);
+    }
+
     /// Returns Ok(slot) if the wearable can be equipped given current state.
     fn validate_wearable(&self, meta: &AssetMeta) -> Result<Slot, String> {
         if self.skeleton.is_none() {
@@ -1796,6 +2796,10 @@ impl App {
             "cube",
         );
         self.enter_static_mode(cube, mat, "cube (placeholder)".into());
+        // Placeholder cube isn't vertex-editable and has no texture to analyse.
+        self.editable_mesh = crate::mesh_edit::EditableMesh::default();
+        self.mesh_uvs = Vec::new();
+        self.mesh_texture = None;
     }
 
     fn handle_side_panel_action(&mut self, action: SidePanelAction) {
@@ -1901,11 +2905,35 @@ impl App {
                 }
             }
             SidePanelAction::SetExpression(expr) => {
-                self.run_legacy_undoable("set expression", |app| {
-                    app.avatar.expression = expr;
-                    app.panel_status.current_expression = expr;
-                    app.apply_face_expression(expr);
-                });
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::ExpressionApplyPreset(ExpressionApplyPresetPayload {
+                        preset: expr.as_save_str().to_string(),
+                    }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "expression.apply_preset dispatch failed");
+                }
+            }
+            SidePanelAction::ApplyExpressionPreset(preset) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::ExpressionApplyPreset(ExpressionApplyPresetPayload { preset }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "expression.apply_preset dispatch failed");
+                }
+            }
+            SidePanelAction::SetBlendWeight(weight) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::ExpressionSetBlendWeight(ExpressionSetBlendWeightPayload {
+                        weight,
+                    }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "expression.set_blend_weight dispatch failed");
+                }
             }
             SidePanelAction::SetShowSkeleton(value) => {
                 self.panel_status.show_skeleton = value && self.skeleton.is_some();
@@ -1988,7 +3016,717 @@ impl App {
             SidePanelAction::SetEditorMode(mode) => {
                 self.dispatch_set_editor_mode(mode);
             }
+            SidePanelAction::ToggleBoneCollapsed(id) => {
+                if !self.collapsed_bones.insert(id.clone()) {
+                    self.collapsed_bones.remove(&id);
+                }
+            }
+            SidePanelAction::SetBoneDisplayName {
+                bone_id,
+                display_name,
+            } => {
+                self.dispatch_set_bone_display_name(bone_id, display_name);
+            }
+            SidePanelAction::SetBoneLockFlags {
+                bone_id,
+                translation_locked,
+                rotation_locked,
+                scale_locked,
+            } => {
+                self.dispatch_set_bone_lock_flags(
+                    bone_id,
+                    translation_locked,
+                    rotation_locked,
+                    scale_locked,
+                );
+            }
+            SidePanelAction::SetBoneMirror {
+                bone_id,
+                mirror_bone_id,
+            } => {
+                self.dispatch_set_bone_mirror(bone_id, mirror_bone_id);
+            }
+            SidePanelAction::AddAttachmentPoint { bone_id } => {
+                self.dispatch_add_attachment_point(bone_id);
+            }
+            SidePanelAction::RemoveAttachmentPoint { attachment_id } => {
+                self.dispatch_remove_attachment_point(attachment_id);
+            }
+            SidePanelAction::SetAttachmentPoint {
+                attachment_id,
+                bone_id,
+                name,
+                translation,
+                rotation,
+                scale,
+                compatible_slots,
+            } => {
+                self.dispatch_set_attachment_point(
+                    attachment_id,
+                    bone_id,
+                    name,
+                    translation,
+                    rotation,
+                    scale,
+                    compatible_slots,
+                );
+            }
+            // Stage 24 Pose mode actions.
+            SidePanelAction::ApplyPose(pose_id) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::PoseApply(PoseApplyPayload { pose_id }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "pose.apply dispatch failed");
+                }
+            }
+            SidePanelAction::ResetPose => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::PoseReset(PoseResetPayload::default()),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "pose.reset dispatch failed");
+                }
+            }
+            SidePanelAction::SavePose { name } => {
+                self.save_current_pose(name);
+            }
+            SidePanelAction::DeletePose(pose_id) => {
+                self.delete_pose(pose_id);
+            }
+            // Stage 25 animation actions.
+            SidePanelAction::CreateClip {
+                name,
+                fps,
+                duration_frames,
+                looping,
+            } => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::AnimationCreateClip(AnimationCreateClipPayload {
+                        name,
+                        fps,
+                        duration_frames,
+                        looping,
+                    }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "animation.create_clip dispatch failed");
+                }
+            }
+            SidePanelAction::DeleteClip(clip_id) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::AnimationDeleteClip(AnimationDeleteClipPayload { clip_id }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "animation.delete_clip dispatch failed");
+                }
+            }
+            SidePanelAction::ApplyClip(clip_id) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::AnimationSetActiveClip(AnimationSetActiveClipPayload {
+                        clip_id,
+                    }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "animation.set_active_clip dispatch failed");
+                }
+            }
+            SidePanelAction::InsertKeyframe { bone_id } => {
+                self.dispatch_insert_keyframe(bone_id);
+            }
+            SidePanelAction::DeleteKeyframe {
+                clip_id,
+                bone_id,
+                frame,
+            } => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::AnimationDeleteKeyframe(AnimationDeleteKeyframePayload {
+                        clip_id,
+                        bone_id,
+                        frame,
+                    }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "animation.delete_keyframe dispatch failed");
+                }
+            }
+            SidePanelAction::SeekToFrame(frame) => {
+                if let (Some(player), Some(clip)) = (
+                    self.animation_player.as_mut(),
+                    self.authored_playback_clip
+                        .as_ref()
+                        .or_else(|| self.animation_clips.first()),
+                ) {
+                    player.seek_to_frame(frame, clip);
+                    self.panel_status.animation_time = player.time;
+                    self.panel_status.current_frame = player.current_frame();
+                    self.invalidate_pose_cache();
+                }
+            }
+            // Stage 27 asset search.
+            SidePanelAction::SetAssetSearchQuery(q) => {
+                self.asset_search_query = q;
+            }
+            SidePanelAction::SetAssetSearchCompatibleOnly(v) => {
+                self.asset_search_compatible_only = v;
+            }
+            // Stage 28 scripting.
+            SidePanelAction::LoadScript(path) => {
+                self.handle_load_script(path);
+            }
+            SidePanelAction::DryRunScript => {
+                self.handle_dry_run_script();
+            }
+            SidePanelAction::ExecuteScript => {
+                self.handle_execute_script();
+            }
+            SidePanelAction::ExportHistoryAsScript => {
+                self.handle_export_history_as_script();
+            }
+            SidePanelAction::NewProject => {
+                let env = self.command(
+                    commands::CommandSource::Ui,
+                    commands::CommandPayload::ProjectNew(commands::ProjectNewPayload::default()),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "project.new failed");
+                }
+            }
+            SidePanelAction::OpenProject(path) if !path.is_empty() => {
+                let env = self.command(
+                    commands::CommandSource::Ui,
+                    commands::CommandPayload::ProjectOpen(commands::ProjectOpenPayload { path }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "project.open failed");
+                }
+            }
+            SidePanelAction::OpenProject(_) => {
+                // Empty path = user dismissed the dialog; no-op.
+            }
+            SidePanelAction::SaveProject => {
+                let env = self.command(
+                    commands::CommandSource::Ui,
+                    commands::CommandPayload::ProjectSave(commands::ProjectSavePayload::default()),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    // No project path set yet — prompt for save_as path.
+                    warn!(error = %e, "project.save failed (no path set)");
+                    self.toast_info("No project path — use Save As.", 4);
+                }
+            }
+            SidePanelAction::SaveProjectAs(path) if !path.is_empty() => {
+                let env = self.command(
+                    commands::CommandSource::Ui,
+                    commands::CommandPayload::ProjectSaveAs(commands::ProjectSaveAsPayload {
+                        path,
+                    }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    warn!(error = %e, "project.save_as failed");
+                }
+            }
+            SidePanelAction::SaveProjectAs(_) => {
+                // Empty path = user dismissed the dialog; no-op.
+            }
+
+            // AI mesh generation actions.
+            SidePanelAction::GenerateMeshFromModel(extra) => {
+                self.handle_mesh_generate(extra);
+            }
+            SidePanelAction::SetMeshGenRefineText(text) => {
+                self.panel_status.mesh_gen_refine_text = text;
+            }
+            SidePanelAction::SetMeshBrushRadius(frac) => {
+                self.mesh_edit_brush_frac = frac.clamp(0.0, 1.0);
+            }
+
+            // Stage 31 — AI chat actions
+            SidePanelAction::AiSendMessage(text) if !text.is_empty() => {
+                self.handle_ai_send(text);
+            }
+            SidePanelAction::AiSendMessage(_) => {}
+            SidePanelAction::AiClearChat => {
+                self.ai_chat.clear();
+                self.clear_ai_proposal_state();
+            }
+            SidePanelAction::AiSetProvider(key) => {
+                self.ai_provider = match key.as_str() {
+                    "openai" => AiProvider::OpenAi,
+                    _ => AiProvider::Anthropic,
+                };
+                self.config.editor.ai_provider = key;
+            }
+            SidePanelAction::AiSetModel(model) => {
+                self.config.editor.ai_model = model;
+            }
+            SidePanelAction::AiSetApiKey(key) => {
+                self.ai_api_key = key;
+            }
+            SidePanelAction::AiDryRunProposal => {
+                self.handle_ai_dry_run_proposal();
+            }
+            SidePanelAction::AiApplyProposal => {
+                self.handle_ai_apply_proposal();
+            }
+            SidePanelAction::AiSaveProposalAsScript => {
+                self.handle_ai_save_proposal_as_script();
+            }
+            SidePanelAction::AiRejectProposal => {
+                self.clear_ai_proposal_state();
+                self.toast_info("Dismissed AI proposal", 2);
+            }
         }
+    }
+
+    /// Build the Stage 33 structured live context for the AI system prompt.
+    fn build_live_context(&self) -> LiveContext {
+        let current_mode = serde_json::to_value(self.current_mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "character".to_string());
+
+        // Equipped slots with display names.
+        let equipped_slots: Vec<(String, String, String)> = avatar::Slot::ALL
+            .iter()
+            .filter_map(|slot| {
+                let asset_id = self.avatar.equipped(*slot)?;
+                let display_name = self
+                    .equipped_slots
+                    .get(slot)
+                    .map(|r| r.display_name.clone())
+                    .unwrap_or_else(|| asset_id.to_string());
+                Some((
+                    slot_stable_name(*slot).to_string(),
+                    asset_id.to_string(),
+                    display_name,
+                ))
+            })
+            .collect();
+
+        // Saved poses.
+        let saved_poses: Vec<(String, String)> = self
+            .saved_poses
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+
+        // Saved clips.
+        let saved_clips: Vec<(String, String)> = self
+            .saved_clips
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+
+        // Catalog sample — up to 20 assets, grouped by slot.
+        let catalog_sample: Vec<(String, String, String)> = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.all().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .take(20)
+            .map(|m| (m.category.as_sql_str().to_string(), m.id, m.display_name))
+            .collect();
+
+        // Skeleton bones — expose scene IDs, display names, and parent IDs.
+        let skeleton_bones: Vec<ai_contract::BoneInfo> = self
+            .skeleton
+            .as_ref()
+            .map(|skel| {
+                skel.bones
+                    .iter()
+                    .enumerate()
+                    .map(|(i, bone)| {
+                        let scene_id = bone_scene_id(&bone.name);
+                        let display_name = self
+                            .bone_metadata
+                            .get(&scene_id)
+                            .and_then(|m| m.display_name.clone())
+                            .unwrap_or_else(|| bone.name.clone());
+                        let parent_scene_id = bone
+                            .parent
+                            .and_then(|p| skel.bones.get(p.0))
+                            .map(|pb| bone_scene_id(&pb.name))
+                            .unwrap_or_default();
+                        let _ = i; // index available if needed
+                        ai_contract::BoneInfo {
+                            scene_id,
+                            display_name,
+                            parent_scene_id,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Best available name for the loaded asset (for character recognition).
+        // A statically-loaded body (e.g. the rubber duck) is the most specific
+        // identity — prefer its catalog name. `current_character_name` is only
+        // meaningful for a real avatar; in static mode it's the placeholder
+        // "Avatar", which would defeat character recognition.
+        let loaded_asset_name = if let Some(id) = self.static_asset_id.as_deref() {
+            self.catalog
+                .as_ref()
+                .and_then(|c| c.find(id).ok().flatten())
+                .map(|m| m.display_name)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| self.static_label.clone())
+        } else if !self.current_character_name.is_empty() {
+            self.current_character_name.clone()
+        } else {
+            self.static_label.clone()
+        };
+
+        // Stage 37 — recognise visual parts of an unrigged textured mesh so the
+        // AI can reason about a rigless character (e.g. the rubber duck). Only
+        // meaningful when there is no skeleton; skip the work otherwise.
+        let mesh_parts = if skeleton_bones.is_empty() && self.mesh_texture.is_some() {
+            let character = ai_contract::detect_character(&[loaded_asset_name.as_str()]);
+            crate::mesh_parts::analyze_mesh_parts(
+                &self.editable_mesh.positions,
+                &self.mesh_uvs,
+                self.mesh_texture.as_ref(),
+                character,
+            )
+        } else {
+            Vec::new()
+        };
+
+        LiveContext {
+            current_mode,
+            expression_preset: self.avatar.expression.as_save_str().to_string(),
+            expression_blend_weight: self.expression_blend_weight,
+            equipped_slots,
+            saved_poses,
+            saved_clips,
+            catalog_sample,
+            skeleton_bones,
+            loaded_asset_name,
+            mesh_parts,
+        }
+    }
+
+    fn build_ai_system_prompt(&self) -> String {
+        ai_contract::build_system_prompt(&self.build_live_context())
+    }
+
+    fn clear_ai_proposal_state(&mut self) {
+        self.ai_response = None;
+        self.ai_proposal_dry_run = None;
+    }
+
+    fn current_ai_proposal(&self) -> Option<&AiCommandProposal> {
+        self.ai_response.as_ref()?.proposal.as_ref()
+    }
+
+    fn proposal_script_name(&self, proposal: &AiCommandProposal) -> String {
+        if proposal.summary.trim().is_empty() {
+            format!("AI Proposal {}", timestamp_millis())
+        } else {
+            proposal.summary.clone()
+        }
+    }
+
+    fn ai_proposal_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(&json!({
+            "kind": self.ai_response.as_ref().map(|r| &r.kind),
+            "chatText": self.ai_response.as_ref().map(|r| r.chat_text.clone()).unwrap_or_default(),
+            "rawText": self.ai_response.as_ref().map(|r| r.raw_text.clone()).unwrap_or_default(),
+            "parseError": self.ai_response.as_ref().and_then(|r| r.parse_error.clone()),
+            "proposal": self.ai_response.as_ref().and_then(|r| r.proposal.clone()),
+            "dryRun": self.ai_proposal_dry_run.clone(),
+        }))
+    }
+
+    fn refresh_ai_proposal_analysis(&mut self) {
+        let Some(proposal) = self.current_ai_proposal().cloned() else {
+            self.ai_proposal_dry_run = None;
+            return;
+        };
+        let Some(router) = self.command_router.as_ref() else {
+            self.ai_proposal_dry_run = None;
+            return;
+        };
+        let script = proposal.to_script(self.proposal_script_name(&proposal));
+        let report = router.dry_run_batch(self, &script);
+        self.ai_proposal_dry_run = Some(report.clone());
+        if let Some(parsed) = self.ai_response.as_mut() {
+            if let Some(proposal) = parsed.proposal.as_mut() {
+                proposal.predicted_changes = report
+                    .reports
+                    .iter()
+                    .flat_map(|r| r.predicted_changes.clone())
+                    .collect();
+                proposal.warnings.retain(|w| !w.starts_with("dry-run: "));
+                proposal.errors.retain(|e| !e.starts_with("dry-run: "));
+                for (index, step_report) in report.reports.iter().enumerate() {
+                    for diag in &step_report.diagnostics {
+                        let line = format!(
+                            "dry-run: step {} {}: {}",
+                            index + 1,
+                            step_report.command_name,
+                            diag.message
+                        );
+                        match diag.severity {
+                            commands::ValidationSeverity::Info
+                            | commands::ValidationSeverity::Warning => {
+                                proposal.warnings.push(line);
+                            }
+                            commands::ValidationSeverity::Error
+                            | commands::ValidationSeverity::Fatal => {
+                                proposal.errors.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_latest_ai_response(&mut self) {
+        let Some(message) = self
+            .ai_chat
+            .messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, ai_chat::MessageRole::Assistant))
+        else {
+            self.clear_ai_proposal_state();
+            return;
+        };
+        let prompt = self
+            .ai_chat
+            .messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, ai_chat::MessageRole::User))
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        let mut parsed = ai_proposal::parse_ai_response(&prompt, &message.content);
+        if let Some(proposal) = parsed.proposal.as_mut() {
+            proposal.id = format!("proposal_{}", self.next_command_id());
+        }
+        self.ai_response = Some(parsed);
+        self.refresh_ai_proposal_analysis();
+    }
+
+    fn poll_ai_response(&mut self) -> bool {
+        if !self.ai_chat.poll_response() {
+            return false;
+        }
+        self.process_latest_ai_response();
+        true
+    }
+
+    fn handle_ai_dry_run_proposal(&mut self) {
+        if self.current_ai_proposal().is_none() {
+            self.toast_info("No AI proposal to dry-run", 2);
+            return;
+        }
+        self.refresh_ai_proposal_analysis();
+        if self
+            .ai_proposal_dry_run
+            .as_ref()
+            .map(|r| r.valid)
+            .unwrap_or(false)
+        {
+            self.toast_success("AI proposal dry-run passed", 2);
+        } else {
+            self.toast_info("AI proposal dry-run needs review", 3);
+        }
+    }
+
+    fn handle_ai_apply_proposal(&mut self) {
+        let Some(proposal) = self.current_ai_proposal().cloned() else {
+            self.toast_info("No AI proposal to apply", 2);
+            return;
+        };
+        if let Some(report) = self.ai_proposal_dry_run.as_ref() {
+            if !report.valid {
+                self.toast_error("AI proposal has dry-run errors", 3);
+                return;
+            }
+        }
+        for step in &proposal.commands {
+            let env = self.command(CommandSource::AiPrompt, step.payload.clone());
+            if let Err(err) = self.execute_command(env) {
+                self.toast_error(format!("AI proposal failed: {err}"), 4);
+                return;
+            }
+        }
+        self.toast_success(
+            format!(
+                "Applied AI proposal ({} command(s))",
+                proposal.commands.len()
+            ),
+            3,
+        );
+    }
+
+    fn handle_ai_save_proposal_as_script(&mut self) {
+        let Some(proposal) = self.current_ai_proposal().cloned() else {
+            self.toast_info("No AI proposal to save", 2);
+            return;
+        };
+        let script = proposal.to_script(self.proposal_script_name(&proposal));
+        let dir = self.paths.user_data.join("scripts");
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.toast_error(format!("Could not create scripts dir: {err}"), 4);
+            return;
+        }
+        let path = dir.join(format!("ai_proposal_{}.json", timestamp_millis()));
+        match script.to_json() {
+            Ok(body) => match std::fs::write(&path, body) {
+                Ok(_) => self.toast_success(format!("Saved AI proposal to {}", path.display()), 4),
+                Err(err) => self.toast_error(format!("Could not save script: {err}"), 4),
+            },
+            Err(err) => self.toast_error(format!("Could not serialize script: {err}"), 4),
+        }
+    }
+
+    fn handle_ai_send(&mut self, text: String) {
+        if self.ai_api_key.trim().is_empty() {
+            self.ai_chat.last_error =
+                Some("Enter an API key in the AI settings panel first.".to_string());
+            return;
+        }
+        self.clear_ai_proposal_state();
+        // Add the user message.
+        self.ai_chat.messages.push(ai_chat::AiMessage {
+            role: ai_chat::MessageRole::User,
+            content: text,
+        });
+        self.ai_chat.is_loading = true;
+        self.ai_chat.last_error = None;
+
+        // Build system prompt with live avatar context.
+        let system = self.build_ai_system_prompt();
+
+        // Model: use config override or provider default.
+        let model = if self.config.editor.ai_model.is_empty() {
+            self.ai_provider.default_model().to_string()
+        } else {
+            self.config.editor.ai_model.clone()
+        };
+
+        // Launch the background request.
+        let result: ai_chat::PendingSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        self.ai_chat.pending = Some(std::sync::Arc::clone(&result));
+        ai_chat::send_request(
+            self.ai_provider,
+            self.ai_api_key.clone(),
+            model,
+            self.ai_chat.messages.clone(),
+            system,
+            result,
+            self.egui_ctx.clone(),
+        );
+    }
+
+    /// Kick off AI mesh generation from the currently-loaded model's detected
+    /// structure. `extra` is an optional refinement instruction appended to the
+    /// prompt (e.g. "make the beak longer") for iterative correction.
+    fn handle_mesh_generate(&mut self, extra: Option<String>) {
+        if self.ai_api_key.trim().is_empty() {
+            self.toast_error("Set an API key (.env or AI panel) first.", 4);
+            return;
+        }
+        if self.mesh_gen_loading {
+            return; // one request at a time
+        }
+        let ctx = self.build_live_context();
+        let character = ai_contract::detect_character(&[ctx.loaded_asset_name.as_str()]);
+        let mut prompt = crate::mesh_gen::build_generation_prompt(
+            character,
+            &ctx.loaded_asset_name,
+            &ctx.mesh_parts,
+        );
+        if let Some(instruction) = extra.filter(|s| !s.trim().is_empty()) {
+            prompt.push_str(&format!(
+                "\nRefinement requested by the user: {instruction}\n\
+                 Adjust the primitives accordingly and return the full updated list.\n"
+            ));
+        }
+
+        let model = if self.config.editor.ai_model.is_empty() {
+            self.ai_provider.default_model().to_string()
+        } else {
+            self.config.editor.ai_model.clone()
+        };
+        let messages = vec![ai_chat::AiMessage {
+            role: ai_chat::MessageRole::User,
+            content: prompt,
+        }];
+        let system = "You are a 3D mesh generation assistant. You place simple \
+                      primitives to approximate an object. Return ONLY a JSON object \
+                      with a \"primitives\" array — no prose, no code fences."
+            .to_string();
+
+        let result: ai_chat::PendingSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        self.mesh_gen_pending = Some(std::sync::Arc::clone(&result));
+        self.mesh_gen_loading = true;
+        self.toast_info("Generating mesh from the loaded model…", 2);
+        ai_chat::send_request(
+            self.ai_provider,
+            self.ai_api_key.clone(),
+            model,
+            messages,
+            system,
+            result,
+            self.egui_ctx.clone(),
+        );
+    }
+
+    /// Poll the mesh-generation background slot; on a response, parse the AI's
+    /// primitives, assemble geometry, and dispatch the `mesh.generate` command.
+    fn poll_mesh_gen_response(&mut self) -> bool {
+        let Some(pending) = &self.mesh_gen_pending else {
+            return false;
+        };
+        let mut guard = pending.lock().unwrap();
+        let Some(result) = guard.take() else {
+            return false;
+        };
+        drop(guard);
+        self.mesh_gen_pending = None;
+        self.mesh_gen_loading = false;
+
+        let raw = match result {
+            Ok(text) => text,
+            Err(e) => {
+                self.toast_error(format!("Mesh generation failed: {e}"), 5);
+                return true;
+            }
+        };
+        let primitives = match crate::mesh_gen::parse_primitives(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                self.toast_error(format!("Could not parse generated mesh: {e}"), 5);
+                return true;
+            }
+        };
+        let mesh = crate::mesh_gen::assemble(&primitives);
+        let summary = format!("AI mesh ({} primitives)", primitives.len());
+        let env = self.command(
+            CommandSource::AiPrompt,
+            CommandPayload::MeshGenerate(MeshGeneratePayload {
+                positions: mesh.positions,
+                indices: mesh.indices,
+                summary: summary.clone(),
+            }),
+        );
+        match self.execute_command(env) {
+            Ok(()) => self.toast_success(summary, 3),
+            Err(e) => self.toast_error(format!("Generated mesh rejected: {e}"), 5),
+        }
+        true
     }
 
     fn dispatch_select_object(&mut self, id: String) {
@@ -2101,13 +3839,164 @@ impl App {
         }
     }
 
+    fn dispatch_set_bone_display_name(&mut self, bone_id: String, display_name: String) {
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::SkeletonSetBoneDisplayName(
+                commands::SkeletonSetBoneDisplayNamePayload {
+                    bone_id,
+                    name: display_name,
+                },
+            ),
+        );
+        if let Err(e) = self.execute_command(env) {
+            warn!(error = %e, "skeleton.set_bone_display_name dispatch failed");
+        }
+    }
+
+    fn dispatch_set_bone_lock_flags(
+        &mut self,
+        bone_id: String,
+        translation_locked: bool,
+        rotation_locked: bool,
+        scale_locked: bool,
+    ) {
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::SkeletonSetBoneLockFlags(commands::SkeletonSetBoneLockFlagsPayload {
+                bone_id,
+                translation_locked,
+                rotation_locked,
+                scale_locked,
+            }),
+        );
+        if let Err(e) = self.execute_command(env) {
+            warn!(error = %e, "skeleton.set_bone_lock_flags dispatch failed");
+        }
+    }
+
+    fn dispatch_set_bone_mirror(&mut self, bone_id: String, mirror_bone_id: Option<String>) {
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::SkeletonSetBoneMirror(commands::SkeletonSetBoneMirrorPayload {
+                bone_id,
+                mirror_bone_id,
+            }),
+        );
+        if let Err(e) = self.execute_command(env) {
+            warn!(error = %e, "skeleton.set_bone_mirror dispatch failed");
+        }
+    }
+
+    fn dispatch_add_attachment_point(&mut self, bone_id: String) {
+        let id = self.next_attachment_id();
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::SkeletonAddAttachmentPoint(
+                commands::SkeletonAddAttachmentPointPayload {
+                    id: id.clone(),
+                    bone_id: bone_id.clone(),
+                    name: format!("Attachment {}", self.attachment_counter),
+                    local_translation: [0.0, 0.0, 0.0],
+                    local_rotation: [0.0, 0.0, 0.0, 1.0],
+                    local_scale: [1.0, 1.0, 1.0],
+                    compatible_slots: vec![Slot::Accessory],
+                },
+            ),
+        );
+        if let Err(e) = self.execute_command(env) {
+            warn!(error = %e, "skeleton.add_attachment_point dispatch failed");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_set_attachment_point(
+        &mut self,
+        attachment_id: String,
+        bone_id: String,
+        name: String,
+        translation: [f32; 3],
+        rotation: [f32; 4],
+        scale: [f32; 3],
+        compatible_slots: Vec<Slot>,
+    ) {
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::SkeletonSetAttachmentPoint(
+                commands::SkeletonSetAttachmentPointPayload {
+                    attachment_id,
+                    bone_id,
+                    name,
+                    local_translation: translation,
+                    local_rotation: rotation,
+                    local_scale: scale,
+                    compatible_slots,
+                },
+            ),
+        );
+        if let Err(e) = self.execute_command(env) {
+            warn!(error = %e, "skeleton.set_attachment_point dispatch failed");
+        }
+    }
+
+    fn dispatch_remove_attachment_point(&mut self, attachment_id: String) {
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::SkeletonRemoveAttachmentPoint(
+                commands::SkeletonRemoveAttachmentPointPayload { attachment_id },
+            ),
+        );
+        if let Err(e) = self.execute_command(env) {
+            warn!(error = %e, "skeleton.remove_attachment_point dispatch failed");
+        }
+    }
+
     /// Side-panel asset row click â€” dispatches by the asset's category.
     fn current_animation_name(&self) -> Option<String> {
         self.animation_player.as_ref().and_then(|player| {
-            self.animation_clips
+            self.active_animation_clips()
                 .get(player.selected_clip)
                 .map(|clip| clip.name.clone())
         })
+    }
+
+    /// Returns the active clip slice for sampling: the authored clip (if active)
+    /// or the GLB-loaded clips list. `player.selected_clip` is always 0 when
+    /// an authored clip is active.
+    fn active_animation_clips(&self) -> &[animation::AnimationClip] {
+        if let Some(authored) = &self.authored_playback_clip {
+            std::slice::from_ref(authored)
+        } else {
+            &self.animation_clips
+        }
+    }
+
+    /// Recompute `authored_playback_clip` from the current `active_clip_id`.
+    fn recompute_authored_playback_clip(&mut self) {
+        let Some(clip_id) = self.active_clip_id.clone() else {
+            self.authored_playback_clip = None;
+            return;
+        };
+        let Some(saved) = self.saved_clips.iter().find(|c| c.id == clip_id).cloned() else {
+            self.authored_playback_clip = None;
+            return;
+        };
+        let bone_map: std::collections::HashMap<String, usize> = self
+            .skeleton
+            .as_ref()
+            .map(|sk| {
+                sk.bones
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (bone_scene_id(&b.name), i))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.authored_playback_clip = Some(clip_io::to_animation_clip(&saved, &bone_map));
+        if let Some(player) = self.animation_player.as_mut() {
+            player.selected_clip = 0;
+            player.fps = saved.fps;
+        }
     }
 
     fn save_current_character(&mut self) {
@@ -2161,6 +4050,98 @@ impl App {
             image::ColorType::Rgba8,
         )?;
         Ok(())
+    }
+
+    fn save_current_pose(&mut self, name: String) {
+        use std::time::SystemTime;
+        let id = format!("pose_{}_{}", stable_token(&name), timestamp_millis());
+        let bone_overrides: HashMap<String, BoneOverrideEntry> = self
+            .object_overrides
+            .iter()
+            .filter(|(k, _)| k.starts_with("bone_"))
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    BoneOverrideEntry {
+                        translation: v.translation,
+                        rotation: v.rotation,
+                        scale: v.scale,
+                    },
+                )
+            })
+            .collect();
+        let created_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| format!("{}", d.as_secs()))
+            .unwrap_or_else(|_| "0".to_string());
+        let pose = SavedPose {
+            id: id.clone(),
+            name,
+            created_at,
+            bone_overrides,
+        };
+        let poses_dir = self.paths.user_data.join("poses");
+        match pose_io::save_pose(&poses_dir, &pose) {
+            Ok(()) => {
+                self.active_pose_id = Some(id);
+                self.saved_poses.push(pose);
+                self.saved_poses.sort_by(|a, b| a.name.cmp(&b.name));
+                self.toast_success("Pose saved", 3);
+            }
+            Err(e) => {
+                warn!(error = %e, "pose save failed");
+                self.panel_status.last_error = Some(format!("Pose save failed: {e}"));
+                self.toast_error(format!("Pose save failed: {e}"), 6);
+            }
+        }
+    }
+
+    fn delete_pose(&mut self, pose_id: String) {
+        let poses_dir = self.paths.user_data.join("poses");
+        match pose_io::delete_pose(&poses_dir, &pose_id) {
+            Ok(()) => {
+                self.saved_poses.retain(|p| p.id != pose_id);
+                if self.active_pose_id.as_deref() == Some(&pose_id) {
+                    self.active_pose_id = None;
+                }
+                self.toast_info("Pose deleted", 3);
+            }
+            Err(e) => {
+                warn!(error = %e, pose_id = %pose_id, "pose delete failed");
+                self.panel_status.last_error = Some(format!("Pose delete failed: {e}"));
+            }
+        }
+    }
+
+    fn dispatch_insert_keyframe(&mut self, bone_id: String) {
+        let Some(clip_id) = self.active_clip_id.clone() else {
+            warn!("InsertKeyframe: no active clip");
+            return;
+        };
+        let current_frame = self
+            .animation_player
+            .as_ref()
+            .map(|p| p.current_frame())
+            .unwrap_or(0);
+        let ov = self
+            .object_overrides
+            .get(&bone_id)
+            .cloned()
+            .unwrap_or_default();
+        let env = self.command(
+            CommandSource::Ui,
+            CommandPayload::AnimationInsertKeyframe(AnimationInsertKeyframePayload {
+                clip_id,
+                bone_id,
+                frame: current_frame,
+                translation: ov.translation,
+                rotation: ov.rotation,
+                scale: ov.scale,
+            }),
+        );
+        if let Err(e) = self.execute_command(env) {
+            warn!(error = %e, "animation.insert_keyframe dispatch failed");
+        }
     }
 
     fn load_saved_character(&mut self, id: &str) {
@@ -2252,6 +4233,12 @@ impl App {
                             return;
                         }
 
+                        // Stage 36/37 — make the static body's vertices editable
+                        // and retain UVs + texture for AI mesh-part recognition.
+                        self.editable_mesh
+                            .set_geometry(loaded.cpu_positions, loaded.cpu_indices);
+                        self.mesh_uvs = loaded.cpu_uvs;
+                        self.mesh_texture = loaded.base_color_image.clone();
                         self.enter_static_mode(loaded.mesh, material, meta.display_name.clone());
                         self.static_asset_id = Some(meta.id.clone());
                         self.sync_scene_graph();
@@ -2351,7 +4338,7 @@ impl App {
                 if let Some(pose) = self
                     .animation_player
                     .as_ref()
-                    .and_then(|p| p.sample_pose(&self.animation_clips, s.bones.len()))
+                    .and_then(|p| p.sample_pose(self.active_animation_clips(), s.bones.len()))
                 {
                     s.world_transforms_from_pose(&pose)
                 } else {
@@ -2526,6 +4513,23 @@ impl App {
                 self.scene_selection.set_objects([avatar_id]);
                 self.scene_graph.selection = self.scene_selection.clone();
             }
+
+            // Stage 36 — apply two deterministic vertex edits so the captured
+            // mesh-edit JSON is reproducible and exercises the command path.
+            if self.editable_mesh.positions.len() >= 2 {
+                for idx in 0u32..2 {
+                    let base = self.editable_mesh.positions[idx as usize];
+                    let env = self.command(
+                        CommandSource::Test,
+                        CommandPayload::MeshMoveVertex(MeshMoveVertexPayload {
+                            vertex_index: idx,
+                            new_position: [base[0] + 0.01, base[1], base[2]],
+                        }),
+                    );
+                    let _ = self.execute_command(env);
+                }
+                self.editable_mesh.selected_vertex = Some(1);
+            }
         }
 
         let out_dir = self.paths.debug_screenshots_dir();
@@ -2543,6 +4547,42 @@ impl App {
         let mode_path = out_dir.join("latest_editor_mode.json");
         std::fs::write(&mode_path, self.editor_mode_json()?)?;
         paths.push(mode_path);
+        let validation_path = out_dir.join("latest_skeleton_validation.json");
+        std::fs::write(&validation_path, self.skeleton_validation_json()?)?;
+        paths.push(validation_path);
+        let poses_path = out_dir.join("latest_poses.json");
+        std::fs::write(&poses_path, self.poses_json()?)?;
+        paths.push(poses_path);
+        let anim_path = out_dir.join("latest_animations.json");
+        std::fs::write(&anim_path, self.animations_json()?)?;
+        paths.push(anim_path);
+        let expr_path = out_dir.join("latest_expression.json");
+        std::fs::write(&expr_path, self.expression_json()?)?;
+        paths.push(expr_path);
+        let mesh_edit_path = out_dir.join("latest_mesh_edit.json");
+        std::fs::write(&mesh_edit_path, self.mesh_edit_json()?)?;
+        paths.push(mesh_edit_path);
+        let mesh_parts_path = out_dir.join("latest_mesh_parts.json");
+        std::fs::write(&mesh_parts_path, self.mesh_parts_json()?)?;
+        paths.push(mesh_parts_path);
+        let mesh_gen_path = out_dir.join("latest_mesh_gen.json");
+        std::fs::write(&mesh_gen_path, self.mesh_gen_json()?)?;
+        paths.push(mesh_gen_path);
+        let search_path = out_dir.join("latest_asset_search.json");
+        std::fs::write(&search_path, self.asset_search_json()?)?;
+        paths.push(search_path);
+        let script_path = out_dir.join("latest_script_run.json");
+        std::fs::write(&script_path, self.script_run_json()?)?;
+        paths.push(script_path);
+        let dry_run_path = out_dir.join("latest_dry_run.json");
+        std::fs::write(&dry_run_path, self.dry_run_json()?)?;
+        paths.push(dry_run_path);
+        let ai_proposal_path = out_dir.join("latest_ai_proposal.json");
+        std::fs::write(&ai_proposal_path, self.ai_proposal_json()?)?;
+        paths.push(ai_proposal_path);
+        let project_path_file = out_dir.join("latest_project.json");
+        std::fs::write(&project_path_file, self.project_json()?)?;
+        paths.push(project_path_file);
         for view in [ExportView::FullBody, ExportView::Portrait] {
             let options = PngExportOptions {
                 size: 1024,
@@ -2650,6 +4690,260 @@ impl App {
             &self.scene_selection,
             &self.inspector_filter,
         );
+        self.panel_status.skeleton_tree =
+            ui::build_skeleton_tree(&self.scene_graph, &self.collapsed_bones);
+        self.panel_status.skeleton_validation = self.skeleton_validation_report();
+        let pose_pairs: Vec<(String, String)> = self
+            .saved_poses
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        self.panel_status.pose_gallery =
+            ui::build_pose_gallery(&pose_pairs, self.active_pose_id.as_deref());
+        self.panel_status.active_pose_id = self.active_pose_id.clone();
+
+        // Clip gallery + timeline for Animation mode.
+        let clip_pairs: Vec<(String, String, u32, u32)> = self
+            .saved_clips
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone(), c.fps, c.duration_frames))
+            .collect();
+        self.panel_status.clip_gallery =
+            ui::build_clip_gallery(&clip_pairs, self.active_clip_id.as_deref());
+        self.panel_status.active_clip_id = self.active_clip_id.clone();
+        let timeline_inputs: Vec<ui::TimelineInput> = if let Some(clip_id) = &self.active_clip_id {
+            self.saved_clips
+                .iter()
+                .find(|c| &c.id == clip_id)
+                .map(|clip| {
+                    clip.tracks
+                        .iter()
+                        .map(|t| ui::TimelineInput {
+                            bone_id: t.bone_id.clone(),
+                            display_name: self
+                                .bone_metadata
+                                .get(&t.bone_id)
+                                .and_then(|m| m.display_name.clone())
+                                .unwrap_or_else(|| t.bone_id.clone()),
+                            frames: t.keyframes.iter().map(|k| k.frame).collect(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.panel_status.timeline_tracks = ui::build_timeline(&timeline_inputs);
+
+        // Expression gallery for Expression mode.
+        const EXPRESSION_PRESETS: &[(&str, &str)] = &[
+            ("neutral", "Neutral"),
+            ("happy", "Happy"),
+            ("sad", "Sad"),
+            ("surprised", "Surprised"),
+            ("angry", "Angry"),
+        ];
+        let active_preset = self.avatar.expression.as_save_str();
+        self.panel_status.expression_gallery =
+            ui::build_expression_gallery(EXPRESSION_PRESETS, Some(active_preset));
+        self.panel_status.expression_blend_weight = self.expression_blend_weight;
+
+        // Stage 36 — mesh edit panel state.
+        self.panel_status.mesh_edit_vertex_count = self.editable_mesh.positions.len();
+        self.panel_status.mesh_edit_selected = self.editable_mesh.selected_vertex;
+        self.panel_status.mesh_edit_brush_frac = self.mesh_edit_brush_frac;
+
+        // AI mesh-gen panel state: detected character + part count of loaded model.
+        // Only computed in Mesh Edit mode — the part analysis samples every vertex.
+        self.panel_status.mesh_gen_loading = self.mesh_gen_loading;
+        if self.current_mode == EditorMode::MeshEdit
+            && !self.editable_mesh.positions.is_empty()
+            && self.skeleton.is_none()
+        {
+            let name = if let Some(id) = self.static_asset_id.as_deref() {
+                self.catalog
+                    .as_ref()
+                    .and_then(|c| c.find(id).ok().flatten())
+                    .map(|m| m.display_name)
+                    .unwrap_or_else(|| self.static_label.clone())
+            } else {
+                self.current_character_name.clone()
+            };
+            let character = ai_contract::detect_character(&[name.as_str()]);
+            self.panel_status.mesh_gen_character = character.label().to_string();
+            self.panel_status.mesh_gen_part_count = if self.mesh_texture.is_some() {
+                crate::mesh_parts::analyze_mesh_parts(
+                    &self.editable_mesh.positions,
+                    &self.mesh_uvs,
+                    self.mesh_texture.as_ref(),
+                    character,
+                )
+                .len()
+            } else {
+                0
+            };
+        } else {
+            self.panel_status.mesh_gen_character.clear();
+            self.panel_status.mesh_gen_part_count = 0;
+        }
+
+        // Asset search results for Asset mode.
+        // Script panel status for AI mode.
+        if let Some(script) = &self.loaded_script {
+            self.panel_status.script_name = script.name.clone();
+            self.panel_status.script_step_count = script.commands.len();
+        } else {
+            self.panel_status.script_name.clear();
+            self.panel_status.script_step_count = 0;
+        }
+        if let Some(report) = &self.last_script_report {
+            self.panel_status.script_last_dry_run = report.dry_run;
+            self.panel_status.script_run_summary = format!(
+                "{}/{} {}",
+                report.executed_steps - report.failed_steps,
+                report.total_steps,
+                if report.failed_steps == 0 {
+                    "OK"
+                } else {
+                    "FAILED"
+                }
+            );
+            self.panel_status.script_run_results = report
+                .steps
+                .iter()
+                .map(|s| ui::ScriptRunStepRow {
+                    step_index: s.step_index,
+                    command_name: s.command_name.clone(),
+                    success: s.success,
+                    note: s
+                        .error
+                        .as_deref()
+                        .or(s.dry_run_note.as_deref())
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .collect();
+        } else {
+            self.panel_status.script_run_results.clear();
+            self.panel_status.script_run_summary.clear();
+        }
+
+        self.panel_status.asset_search_query = self.asset_search_query.clone();
+        self.panel_status.asset_search_compatible_only = self.asset_search_compatible_only;
+        if !self.asset_search_query.is_empty() || self.asset_search_compatible_only {
+            let results = self.run_asset_search();
+            self.panel_status.asset_search_results = results
+                .iter()
+                .take(30)
+                .map(|r| ui::AssetSearchDisplayRow {
+                    id: r.asset.id.clone(),
+                    display_name: r.asset.display_name.clone(),
+                    score: r.score,
+                    top_reason: r.breakdown.top_reason(),
+                })
+                .collect();
+        } else {
+            self.panel_status.asset_search_results.clear();
+        }
+
+        // Project panel status for AI mode.
+        self.panel_status.current_project_path = self
+            .current_project_path
+            .as_deref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.panel_status.recent_projects = self
+            .config
+            .editor
+            .recent_projects
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+
+        // Stage 31 — AI chat panel status.
+        self.panel_status.ai_messages = self
+            .ai_chat
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str().to_string(), m.content.clone()))
+            .collect();
+        self.panel_status.ai_loading = self.ai_chat.is_loading;
+        self.panel_status.ai_last_error = self.ai_chat.last_error.clone();
+        self.panel_status.ai_provider_label = self.ai_provider.label().to_string();
+        self.panel_status.ai_model = self.config.editor.ai_model.clone();
+        self.panel_status.ai_response_kind = self
+            .ai_response
+            .as_ref()
+            .map(|r| match r.kind {
+                AiResponseKind::Chat => "chat",
+                AiResponseKind::CommandProposal => "command_proposal",
+                AiResponseKind::ParseError => "parse_error",
+            })
+            .unwrap_or("chat")
+            .to_string();
+        self.panel_status.ai_proposal_parse_error = self
+            .ai_response
+            .as_ref()
+            .and_then(|r| r.parse_error.clone());
+        self.panel_status.ai_has_proposal = self.current_ai_proposal().is_some();
+        self.panel_status.ai_proposal_valid = self
+            .ai_proposal_dry_run
+            .as_ref()
+            .map(|r| r.valid)
+            .unwrap_or(false);
+        self.panel_status.ai_proposal_summary = self
+            .current_ai_proposal()
+            .map(|p| p.summary.clone())
+            .unwrap_or_default();
+        self.panel_status.ai_proposal_requires_approval = self
+            .current_ai_proposal()
+            .map(|p| p.requires_user_approval)
+            .unwrap_or(false);
+        self.panel_status.ai_proposal_confidence =
+            self.current_ai_proposal().and_then(|p| p.confidence);
+        self.panel_status.ai_proposal_commands = self
+            .current_ai_proposal()
+            .map(|proposal| {
+                proposal
+                    .commands
+                    .iter()
+                    .map(|step| AiProposalCommandRow {
+                        command_name: step.name.as_str().to_string(),
+                        comment: step.comment.clone().unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.panel_status.ai_proposal_changes = self
+            .ai_proposal_dry_run
+            .as_ref()
+            .map(|report| {
+                report
+                    .reports
+                    .iter()
+                    .flat_map(|r| {
+                        r.predicted_changes.iter().map(|change| {
+                            let before = change.before.clone().unwrap_or_else(|| "?".to_string());
+                            let after = change.after.clone().unwrap_or_else(|| "?".to_string());
+                            match &change.note {
+                                Some(note) => {
+                                    format!("{}: {} -> {} ({})", change.target, before, after, note)
+                                }
+                                None => format!("{}: {} -> {}", change.target, before, after),
+                            }
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.panel_status.ai_proposal_warnings = self
+            .current_ai_proposal()
+            .map(|p| p.warnings.clone())
+            .unwrap_or_default();
+        self.panel_status.ai_proposal_errors = self
+            .current_ai_proposal()
+            .map(|p| p.errors.clone())
+            .unwrap_or_default();
     }
 
     /// Runs one frame. Returns any side-panel action the user triggered so
@@ -2660,17 +4954,41 @@ impl App {
         // Tick animation here so the slot-iteration block below can use a
         // shared `&` borrow of self.skeleton + self.animation_*.
         let dt = self.clock.tick();
-        if let (Some(player), Some(clip)) =
-            (self.animation_player.as_mut(), self.animation_clips.first())
-        {
+        // Prefer the authored playback clip; fall back to the GLB-loaded clips.
+        let playback_clip = self
+            .authored_playback_clip
+            .as_ref()
+            .or_else(|| self.animation_clips.first());
+        if let (Some(player), Some(clip)) = (self.animation_player.as_mut(), playback_clip) {
             player.tick(dt, clip);
             self.panel_status.animation_time = player.time;
             self.panel_status.animation_playing = player.playing;
             self.panel_status.animation_looping = player.looping;
             self.panel_status.animation_duration = clip.duration;
+            self.panel_status.current_frame = player.current_frame();
+            self.panel_status.animation_fps = player.fps;
         }
         self.sync_scene_graph();
         self.refresh_equipped_rows();
+
+        // Stage 36 — compute vertex overlay dots before the egui closure so the
+        // paint loop captures only locals (avoids borrowing self twice).
+        let (mesh_overlay_dots, mesh_overlay_origin) =
+            if self.current_mode == EditorMode::MeshEdit {
+                let screen = self.mesh_edit_screen_positions();
+                let dots = crate::mesh_edit::compute_vertex_dots(
+                    &screen,
+                    self.editable_mesh.selected_vertex,
+                    3.0,
+                    6.0,
+                );
+                (
+                    dots,
+                    [self.mesh_edit_viewport[0], self.mesh_edit_viewport[1]],
+                )
+            } else {
+                (Vec::new(), [0.0, 0.0])
+            };
 
         // --- 1. Run an egui frame --------------------------------------------
         let window = self.window.as_ref()?;
@@ -2696,6 +5014,26 @@ impl App {
             // (typical case: user clicks inspector while left panel state
             // also changed). Left actions still flow through next tick.
             panel_action = right.or(left).or(top);
+
+            // Stage 36 — paint the vertex overlay dots over the 3D viewport.
+            if !mesh_overlay_dots.is_empty() {
+                let ppp = ctx.pixels_per_point();
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("mesh_edit_overlay"),
+                ));
+                for dot in &mesh_overlay_dots {
+                    let px = (mesh_overlay_origin[0] + dot.center[0]) / ppp;
+                    let py = (mesh_overlay_origin[1] + dot.center[1]) / ppp;
+                    let color = if dot.selected {
+                        egui::Color32::from_rgb(255, 200, 40)
+                    } else {
+                        egui::Color32::from_rgb(80, 180, 255)
+                    };
+                    painter.circle_filled(egui::pos2(px, py), dot.radius, color);
+                }
+            }
+
             self.toasts.show(ctx);
         });
         egui_state.handle_platform_output(window, full_output.platform_output);
@@ -2841,6 +5179,19 @@ impl App {
         } else {
             None
         };
+
+        // Stage 36 — cache projection state for Mesh Edit picking/dragging.
+        if self.current_mode == EditorMode::MeshEdit {
+            let body_model = slot_models
+                .iter()
+                .find(|(s, _)| *s == Slot::Body)
+                .map(|(_, m)| *m)
+                .or(static_model);
+            self.mesh_edit_model = body_model;
+            self.mesh_edit_view_proj = Some(self.camera.view_proj());
+            let [vx, vy, vw, vh] = viewport_rect;
+            self.mesh_edit_viewport = [vx as f32, vy as f32, vw as f32, vh as f32];
+        }
 
         let palette_ref = skinning_palette.as_ref();
         let mut instances: Vec<SceneInstance<'_>> = Vec::new();
@@ -3001,6 +5352,48 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        // Stage 30: if --project-validate was provided, validate and exit.
+        if let Some(path) = self.startup_project_validate_path.take() {
+            let env = self.command(
+                commands::CommandSource::Test,
+                commands::CommandPayload::ProjectValidate(commands::ProjectValidatePayload {
+                    path,
+                }),
+            );
+            if let Err(e) = self.execute_command(env) {
+                error!("project-validate failed: {e}");
+            }
+            event_loop.exit();
+            return;
+        }
+        // Stage 30: if --project was provided, open it on startup.
+        if let Some(path) = self.startup_project_path.take() {
+            let env = self.command(
+                commands::CommandSource::Test,
+                commands::CommandPayload::ProjectOpen(commands::ProjectOpenPayload { path }),
+            );
+            if let Err(e) = self.execute_command(env) {
+                warn!(error = %e, "startup --project open failed");
+            }
+        }
+
+        // Stage 28: if a script was provided on the CLI, run it and optionally exit.
+        if let Some(path) = self.startup_script_path.take() {
+            self.handle_load_script(path);
+            if self.startup_script_dry_run {
+                self.handle_dry_run_script();
+            } else {
+                self.handle_execute_script();
+            }
+            if let Some(report_path) = self.startup_script_report_path.take() {
+                if let Ok(json) = self.script_run_json() {
+                    let _ = std::fs::write(&report_path, json);
+                }
+                event_loop.exit();
+                return;
+            }
+        }
+
         match self.startup_mode {
             StartupMode::AgentCapture => {
                 match self.run_agent_capture() {
@@ -3081,6 +5474,18 @@ impl ApplicationHandler for App {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::RedrawRequested => {
+                // Stage 31: integrate any completed AI response.
+                if self.poll_ai_response() {
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
+                }
+                // AI mesh generation response.
+                if self.poll_mesh_gen_response() {
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
+                }
                 let action = self.redraw();
                 self.ensure_assets_fresh();
                 if let Some(action) = action {
@@ -3101,6 +5506,19 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::MouseInput { state, button, .. } if !egui_consumed => {
+                // Stage 36 — left button picks/drags vertices in Mesh Edit mode.
+                if self.current_mode == EditorMode::MeshEdit && button == MouseButton::Left {
+                    if let Some(pos) = self.mouse.last_pos {
+                        match state {
+                            ElementState::Pressed => {
+                                self.mesh_edit_begin_drag([pos.x, pos.y]);
+                            }
+                            ElementState::Released => {
+                                self.mesh_edit_end_drag([pos.x, pos.y]);
+                            }
+                        }
+                    }
+                }
                 self.mouse.on_button(button, state);
             }
             WindowEvent::CursorLeft { .. } => {
@@ -3108,7 +5526,13 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if !egui_consumed {
-                    if let Some(last) = self.mouse.last_pos {
+                    // In Mesh Edit mode, an active vertex drag takes priority over
+                    // camera orbit; otherwise fall through to normal camera control.
+                    if self.current_mode == EditorMode::MeshEdit
+                        && self.mesh_edit_drag.is_some()
+                    {
+                        self.mesh_edit_update_drag([position.x, position.y]);
+                    } else if let Some(last) = self.mouse.last_pos {
                         let dx = (position.x - last.x) as f32;
                         let dy = (position.y - last.y) as f32;
                         if self.mouse.lmb {
@@ -3422,6 +5846,12 @@ impl CommandRuntime for App {
         if object.locked {
             return ValidationResult::error("OBJECT_LOCKED", "object is locked");
         }
+        if self
+            .bone_metadata(&payload.object_id)
+            .is_some_and(|meta| meta.translation_locked)
+        {
+            return ValidationResult::error("TRANSLATION_LOCKED", "bone translation is locked");
+        }
         if payload.translation.iter().all(|value| value.is_finite()) {
             ValidationResult::valid()
         } else {
@@ -3452,6 +5882,12 @@ impl CommandRuntime for App {
         };
         if object.locked {
             return ValidationResult::error("OBJECT_LOCKED", "object is locked");
+        }
+        if self
+            .bone_metadata(&payload.object_id)
+            .is_some_and(|meta| meta.rotation_locked)
+        {
+            return ValidationResult::error("ROTATION_LOCKED", "bone rotation is locked");
         }
         if !payload.rotation.iter().all(|value| value.is_finite()) {
             return ValidationResult::error("INVALID_ROTATION", "rotation must be finite");
@@ -3493,6 +5929,12 @@ impl CommandRuntime for App {
         if object.locked {
             return ValidationResult::error("OBJECT_LOCKED", "object is locked");
         }
+        if self
+            .bone_metadata(&payload.object_id)
+            .is_some_and(|meta| meta.scale_locked)
+        {
+            return ValidationResult::error("SCALE_LOCKED", "bone scale is locked");
+        }
         if payload
             .scale
             .iter()
@@ -3528,6 +5970,13 @@ impl CommandRuntime for App {
         if object.locked {
             return ValidationResult::error("OBJECT_LOCKED", "object is locked");
         }
+        if payload.delta_translation.is_some()
+            && self
+                .bone_metadata(&payload.object_id)
+                .is_some_and(|meta| meta.translation_locked)
+        {
+            return ValidationResult::error("TRANSLATION_LOCKED", "bone translation is locked");
+        }
         if let Some(translation) = payload.delta_translation {
             if !translation.iter().all(|value| value.is_finite()) {
                 return ValidationResult::error(
@@ -3535,6 +5984,13 @@ impl CommandRuntime for App {
                     "delta translation must be finite",
                 );
             }
+        }
+        if payload.delta_rotation_quat.is_some()
+            && self
+                .bone_metadata(&payload.object_id)
+                .is_some_and(|meta| meta.rotation_locked)
+        {
+            return ValidationResult::error("ROTATION_LOCKED", "bone rotation is locked");
         }
         if let Some(rotation) = payload.delta_rotation_quat {
             if !rotation.iter().all(|value| value.is_finite()) {
@@ -3554,6 +6010,13 @@ impl CommandRuntime for App {
                     "delta rotation must be unit length",
                 );
             }
+        }
+        if payload.delta_scale.is_some()
+            && self
+                .bone_metadata(&payload.object_id)
+                .is_some_and(|meta| meta.scale_locked)
+        {
+            return ValidationResult::error("SCALE_LOCKED", "bone scale is locked");
         }
         if let Some(scale) = payload.delta_scale {
             if !scale.iter().all(|value| value.is_finite()) {
@@ -3628,6 +6091,908 @@ impl CommandRuntime for App {
         Ok(())
     }
 
+    fn validate_skeleton_set_bone_display_name(
+        &self,
+        payload: &commands::SkeletonSetBoneDisplayNamePayload,
+    ) -> ValidationResult {
+        let Ok(id) = SceneId::new(payload.bone_id.clone()) else {
+            return ValidationResult::error("INVALID_BONE_ID", "invalid bone id");
+        };
+        let Some(object) = self.scene_graph.get_object(&id) else {
+            return ValidationResult::error("BONE_NOT_FOUND", "bone not found");
+        };
+        if object.kind != SceneObjectKind::Bone {
+            return ValidationResult::error("NOT_A_BONE", "target object is not a bone");
+        }
+        ValidationResult::valid()
+    }
+
+    fn skeleton_set_bone_display_name(
+        &mut self,
+        payload: &commands::SkeletonSetBoneDisplayNamePayload,
+    ) -> Result<(), CommandError> {
+        let entry = self
+            .bone_metadata
+            .entry(payload.bone_id.clone())
+            .or_default();
+        let trimmed = payload.name.trim();
+        entry.display_name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        if entry == &BoneRigMetadata::default() {
+            self.bone_metadata.remove(&payload.bone_id);
+        }
+        Ok(())
+    }
+
+    fn validate_skeleton_set_bone_lock_flags(
+        &self,
+        payload: &commands::SkeletonSetBoneLockFlagsPayload,
+    ) -> ValidationResult {
+        let Ok(id) = SceneId::new(payload.bone_id.clone()) else {
+            return ValidationResult::error("INVALID_BONE_ID", "invalid bone id");
+        };
+        let Some(object) = self.scene_graph.get_object(&id) else {
+            return ValidationResult::error("BONE_NOT_FOUND", "bone not found");
+        };
+        if object.kind == SceneObjectKind::Bone {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("NOT_A_BONE", "target object is not a bone")
+        }
+    }
+
+    fn skeleton_set_bone_lock_flags(
+        &mut self,
+        payload: &commands::SkeletonSetBoneLockFlagsPayload,
+    ) -> Result<(), CommandError> {
+        let entry = self
+            .bone_metadata
+            .entry(payload.bone_id.clone())
+            .or_default();
+        entry.translation_locked = payload.translation_locked;
+        entry.rotation_locked = payload.rotation_locked;
+        entry.scale_locked = payload.scale_locked;
+        if entry == &BoneRigMetadata::default() {
+            self.bone_metadata.remove(&payload.bone_id);
+        }
+        Ok(())
+    }
+
+    fn validate_skeleton_set_bone_mirror(
+        &self,
+        payload: &commands::SkeletonSetBoneMirrorPayload,
+    ) -> ValidationResult {
+        let Ok(id) = SceneId::new(payload.bone_id.clone()) else {
+            return ValidationResult::error("INVALID_BONE_ID", "invalid bone id");
+        };
+        let Some(object) = self.scene_graph.get_object(&id) else {
+            return ValidationResult::error("BONE_NOT_FOUND", "bone not found");
+        };
+        if object.kind != SceneObjectKind::Bone {
+            return ValidationResult::error("NOT_A_BONE", "target object is not a bone");
+        }
+        if let Some(mirror_bone_id) = payload.mirror_bone_id.as_ref() {
+            let Ok(mirror_id) = SceneId::new(mirror_bone_id.clone()) else {
+                return ValidationResult::error("INVALID_MIRROR_BONE", "invalid mirror bone id");
+            };
+            let Some(mirror) = self.scene_graph.get_object(&mirror_id) else {
+                return ValidationResult::error("MIRROR_BONE_NOT_FOUND", "mirror bone not found");
+            };
+            if mirror.kind != SceneObjectKind::Bone {
+                return ValidationResult::error("MIRROR_NOT_A_BONE", "mirror target is not a bone");
+            }
+            if payload.bone_id == *mirror_bone_id {
+                return ValidationResult::error("SELF_MIRROR", "bone cannot mirror itself");
+            }
+        }
+        ValidationResult::valid()
+    }
+
+    fn skeleton_set_bone_mirror(
+        &mut self,
+        payload: &commands::SkeletonSetBoneMirrorPayload,
+    ) -> Result<(), CommandError> {
+        let entry = self
+            .bone_metadata
+            .entry(payload.bone_id.clone())
+            .or_default();
+        entry.mirror_bone_id = payload.mirror_bone_id.clone();
+        if entry == &BoneRigMetadata::default() {
+            self.bone_metadata.remove(&payload.bone_id);
+        }
+        Ok(())
+    }
+
+    fn validate_skeleton_add_attachment_point(
+        &self,
+        payload: &commands::SkeletonAddAttachmentPointPayload,
+    ) -> ValidationResult {
+        let Ok(id) = SceneId::new(payload.id.clone()) else {
+            return ValidationResult::error("INVALID_ATTACHMENT_ID", "invalid attachment id");
+        };
+        if self.scene_graph.contains(&id) || self.attachment_points.contains_key(&payload.id) {
+            return ValidationResult::error(
+                "DUPLICATE_ATTACHMENT_ID",
+                "attachment id already exists",
+            );
+        }
+        let Ok(bone_id) = SceneId::new(payload.bone_id.clone()) else {
+            return ValidationResult::error("INVALID_BONE_ID", "invalid bone id");
+        };
+        let Some(bone) = self.scene_graph.get_object(&bone_id) else {
+            return ValidationResult::error("BONE_NOT_FOUND", "bone not found");
+        };
+        if bone.kind != SceneObjectKind::Bone {
+            return ValidationResult::error("NOT_A_BONE", "attachment parent must be a bone");
+        }
+        if payload.name.trim().is_empty() {
+            return ValidationResult::error("EMPTY_ATTACHMENT_NAME", "attachment name is required");
+        }
+        if payload.compatible_slots.is_empty() {
+            return ValidationResult::error(
+                "EMPTY_COMPATIBLE_SLOTS",
+                "attachment needs at least one slot",
+            );
+        }
+        if !payload.local_translation.iter().all(|v| v.is_finite())
+            || !payload.local_rotation.iter().all(|v| v.is_finite())
+            || !payload
+                .local_scale
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return ValidationResult::error(
+                "INVALID_ATTACHMENT_TRANSFORM",
+                "attachment transform must be finite and scale positive",
+            );
+        }
+        ValidationResult::valid()
+    }
+
+    fn skeleton_add_attachment_point(
+        &mut self,
+        payload: &commands::SkeletonAddAttachmentPointPayload,
+    ) -> Result<(), CommandError> {
+        self.attachment_points.insert(
+            payload.id.clone(),
+            AttachmentPointRuntime {
+                id: payload.id.clone(),
+                bone_id: payload.bone_id.clone(),
+                name: payload.name.clone(),
+                local_transform: scene::SceneTransform {
+                    translation: payload.local_translation,
+                    rotation: payload.local_rotation,
+                    scale: payload.local_scale,
+                },
+                compatible_slots: payload.compatible_slots.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    fn validate_skeleton_remove_attachment_point(
+        &self,
+        payload: &commands::SkeletonRemoveAttachmentPointPayload,
+    ) -> ValidationResult {
+        if self.attachment_points.contains_key(&payload.attachment_id) {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("ATTACHMENT_NOT_FOUND", "attachment point not found")
+        }
+    }
+
+    fn skeleton_remove_attachment_point(
+        &mut self,
+        payload: &commands::SkeletonRemoveAttachmentPointPayload,
+    ) -> Result<(), CommandError> {
+        self.attachment_points.remove(&payload.attachment_id);
+        self.object_overrides.remove(&payload.attachment_id);
+        Ok(())
+    }
+
+    fn validate_skeleton_set_attachment_point(
+        &self,
+        payload: &commands::SkeletonSetAttachmentPointPayload,
+    ) -> ValidationResult {
+        if !self.attachment_points.contains_key(&payload.attachment_id) {
+            return ValidationResult::error("ATTACHMENT_NOT_FOUND", "attachment point not found");
+        }
+        let Ok(bone_id) = SceneId::new(payload.bone_id.clone()) else {
+            return ValidationResult::error("INVALID_BONE_ID", "invalid bone id");
+        };
+        let Some(bone) = self.scene_graph.get_object(&bone_id) else {
+            return ValidationResult::error("BONE_NOT_FOUND", "bone not found");
+        };
+        if bone.kind != SceneObjectKind::Bone {
+            return ValidationResult::error("NOT_A_BONE", "attachment parent must be a bone");
+        }
+        if payload.name.trim().is_empty() {
+            return ValidationResult::error("EMPTY_ATTACHMENT_NAME", "attachment name is required");
+        }
+        if payload.compatible_slots.is_empty() {
+            return ValidationResult::error(
+                "EMPTY_COMPATIBLE_SLOTS",
+                "attachment needs at least one slot",
+            );
+        }
+        if !payload.local_translation.iter().all(|v| v.is_finite())
+            || !payload.local_rotation.iter().all(|v| v.is_finite())
+            || !payload
+                .local_scale
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return ValidationResult::error(
+                "INVALID_ATTACHMENT_TRANSFORM",
+                "attachment transform must be finite and scale positive",
+            );
+        }
+        ValidationResult::valid()
+    }
+
+    fn skeleton_set_attachment_point(
+        &mut self,
+        payload: &commands::SkeletonSetAttachmentPointPayload,
+    ) -> Result<(), CommandError> {
+        if let Some(attachment) = self.attachment_points.get_mut(&payload.attachment_id) {
+            attachment.bone_id = payload.bone_id.clone();
+            attachment.name = payload.name.clone();
+            attachment.local_transform = scene::SceneTransform {
+                translation: payload.local_translation,
+                rotation: payload.local_rotation,
+                scale: payload.local_scale,
+            };
+            attachment.compatible_slots = payload.compatible_slots.clone();
+        }
+        Ok(())
+    }
+
+    fn validate_pose_apply(&self, payload: &PoseApplyPayload) -> ValidationResult {
+        if payload.pose_id.trim().is_empty() {
+            return ValidationResult::error("EMPTY_POSE_ID", "pose id is empty");
+        }
+        if self.saved_poses.iter().any(|p| p.id == payload.pose_id) {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("POSE_NOT_FOUND", "pose not found")
+        }
+    }
+
+    fn pose_apply(&mut self, payload: &PoseApplyPayload) -> Result<(), CommandError> {
+        let Some(pose) = self
+            .saved_poses
+            .iter()
+            .find(|p| p.id == payload.pose_id)
+            .cloned()
+        else {
+            return Err(CommandError::Validation("POSE_NOT_FOUND".into()));
+        };
+        for (bone_id, entry) in &pose.bone_overrides {
+            let ov = self.object_overrides.entry(bone_id.clone()).or_default();
+            ov.translation = entry.translation;
+            ov.rotation = entry.rotation;
+            ov.scale = entry.scale;
+        }
+        self.active_pose_id = Some(payload.pose_id.clone());
+        self.invalidate_pose_cache();
+        Ok(())
+    }
+
+    fn validate_pose_reset(&self, _payload: &PoseResetPayload) -> ValidationResult {
+        ValidationResult::valid()
+    }
+
+    fn pose_reset(&mut self, _payload: &PoseResetPayload) -> Result<(), CommandError> {
+        for (id, ov) in &mut self.object_overrides {
+            if id.starts_with("bone_") {
+                ov.translation = None;
+                ov.rotation = None;
+                ov.scale = None;
+            }
+        }
+        self.object_overrides.retain(|_, v| !v.is_empty());
+        self.active_pose_id = None;
+        self.invalidate_pose_cache();
+        Ok(())
+    }
+
+    fn validate_animation_create_clip(
+        &self,
+        payload: &AnimationCreateClipPayload,
+    ) -> ValidationResult {
+        if payload.name.trim().is_empty() {
+            return ValidationResult::error("EMPTY_NAME", "clip name is empty");
+        }
+        if payload.fps == 0 || payload.fps > 120 {
+            return ValidationResult::error("INVALID_FPS", "fps must be 1–120");
+        }
+        if payload.duration_frames == 0 || payload.duration_frames > 3600 {
+            return ValidationResult::error("INVALID_DURATION", "duration_frames must be 1–3600");
+        }
+        ValidationResult::valid()
+    }
+
+    fn animation_create_clip(
+        &mut self,
+        payload: &AnimationCreateClipPayload,
+    ) -> Result<(), CommandError> {
+        let id = format!(
+            "clip_{}_{}",
+            stable_token(&payload.name),
+            timestamp_millis()
+        );
+        let clip = SavedClip {
+            id: id.clone(),
+            name: payload.name.clone(),
+            fps: payload.fps,
+            duration_frames: payload.duration_frames,
+            looping: payload.looping,
+            tracks: Vec::new(),
+        };
+        let clips_dir = self.paths.user_data.join("clips");
+        if let Err(e) = clip_io::save_clip(&clips_dir, &clip) {
+            return Err(CommandError::Runtime(format!("save clip: {e}")));
+        }
+        self.saved_clips.push(clip);
+        self.saved_clips.sort_by(|a, b| a.name.cmp(&b.name));
+        self.active_clip_id = Some(id);
+        self.recompute_authored_playback_clip();
+        Ok(())
+    }
+
+    fn validate_animation_delete_clip(
+        &self,
+        payload: &AnimationDeleteClipPayload,
+    ) -> ValidationResult {
+        if payload.clip_id.trim().is_empty() {
+            return ValidationResult::error("EMPTY_CLIP_ID", "clip id is empty");
+        }
+        if self.saved_clips.iter().any(|c| c.id == payload.clip_id) {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("CLIP_NOT_FOUND", "clip not found")
+        }
+    }
+
+    fn animation_delete_clip(
+        &mut self,
+        payload: &AnimationDeleteClipPayload,
+    ) -> Result<(), CommandError> {
+        let clips_dir = self.paths.user_data.join("clips");
+        if let Err(e) = clip_io::delete_clip(&clips_dir, &payload.clip_id) {
+            return Err(CommandError::Runtime(format!("delete clip: {e}")));
+        }
+        self.saved_clips.retain(|c| c.id != payload.clip_id);
+        if self.active_clip_id.as_deref() == Some(&payload.clip_id) {
+            self.active_clip_id = None;
+            self.authored_playback_clip = None;
+        }
+        Ok(())
+    }
+
+    fn validate_animation_set_active_clip(
+        &self,
+        payload: &AnimationSetActiveClipPayload,
+    ) -> ValidationResult {
+        if self.saved_clips.iter().any(|c| c.id == payload.clip_id) {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("CLIP_NOT_FOUND", "clip not found")
+        }
+    }
+
+    fn animation_set_active_clip(
+        &mut self,
+        payload: &AnimationSetActiveClipPayload,
+    ) -> Result<(), CommandError> {
+        self.active_clip_id = Some(payload.clip_id.clone());
+        self.recompute_authored_playback_clip();
+        if let Some(player) = self.animation_player.as_mut() {
+            player.time = 0.0;
+        }
+        self.invalidate_pose_cache();
+        Ok(())
+    }
+
+    fn validate_animation_insert_keyframe(
+        &self,
+        payload: &AnimationInsertKeyframePayload,
+    ) -> ValidationResult {
+        if payload.clip_id.trim().is_empty() || payload.bone_id.trim().is_empty() {
+            return ValidationResult::error("EMPTY_ID", "clip_id and bone_id are required");
+        }
+        let Some(clip) = self.saved_clips.iter().find(|c| c.id == payload.clip_id) else {
+            return ValidationResult::error("CLIP_NOT_FOUND", "clip not found");
+        };
+        if payload.frame > clip.duration_frames {
+            return ValidationResult::error("FRAME_OUT_OF_RANGE", "frame exceeds duration");
+        }
+        ValidationResult::valid()
+    }
+
+    fn animation_insert_keyframe(
+        &mut self,
+        payload: &AnimationInsertKeyframePayload,
+    ) -> Result<(), CommandError> {
+        let Some(clip) = self
+            .saved_clips
+            .iter_mut()
+            .find(|c| c.id == payload.clip_id)
+        else {
+            return Err(CommandError::Validation("CLIP_NOT_FOUND".into()));
+        };
+        let track = clip
+            .tracks
+            .iter_mut()
+            .find(|t| t.bone_id == payload.bone_id);
+        let kf = clip_io::ClipKeyframe {
+            frame: payload.frame,
+            translation: payload.translation,
+            rotation: payload.rotation,
+            scale: payload.scale,
+        };
+        if let Some(track) = track {
+            if let Some(existing) = track
+                .keyframes
+                .iter_mut()
+                .find(|k| k.frame == payload.frame)
+            {
+                *existing = kf;
+            } else {
+                track.keyframes.push(kf);
+                track.keyframes.sort_by_key(|k| k.frame);
+            }
+        } else {
+            clip.tracks.push(clip_io::ClipTrack {
+                bone_id: payload.bone_id.clone(),
+                keyframes: vec![kf],
+            });
+        }
+        let clips_dir = self.paths.user_data.join("clips");
+        let clip_clone = clip.clone();
+        if let Err(e) = clip_io::save_clip(&clips_dir, &clip_clone) {
+            warn!(error = %e, "insert_keyframe: save_clip failed");
+        }
+        self.recompute_authored_playback_clip();
+        self.invalidate_pose_cache();
+        Ok(())
+    }
+
+    fn validate_animation_delete_keyframe(
+        &self,
+        payload: &AnimationDeleteKeyframePayload,
+    ) -> ValidationResult {
+        if payload.clip_id.trim().is_empty() || payload.bone_id.trim().is_empty() {
+            return ValidationResult::error("EMPTY_ID", "clip_id and bone_id are required");
+        }
+        let Some(clip) = self.saved_clips.iter().find(|c| c.id == payload.clip_id) else {
+            return ValidationResult::error("CLIP_NOT_FOUND", "clip not found");
+        };
+        let exists = clip
+            .tracks
+            .iter()
+            .find(|t| t.bone_id == payload.bone_id)
+            .is_some_and(|t| t.keyframes.iter().any(|k| k.frame == payload.frame));
+        if exists {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("KEYFRAME_NOT_FOUND", "keyframe not found")
+        }
+    }
+
+    fn animation_delete_keyframe(
+        &mut self,
+        payload: &AnimationDeleteKeyframePayload,
+    ) -> Result<(), CommandError> {
+        let Some(clip) = self
+            .saved_clips
+            .iter_mut()
+            .find(|c| c.id == payload.clip_id)
+        else {
+            return Err(CommandError::Validation("CLIP_NOT_FOUND".into()));
+        };
+        if let Some(track) = clip
+            .tracks
+            .iter_mut()
+            .find(|t| t.bone_id == payload.bone_id)
+        {
+            track.keyframes.retain(|k| k.frame != payload.frame);
+        }
+        let clips_dir = self.paths.user_data.join("clips");
+        let clip_clone = clip.clone();
+        if let Err(e) = clip_io::save_clip(&clips_dir, &clip_clone) {
+            warn!(error = %e, "delete_keyframe: save_clip failed");
+        }
+        self.recompute_authored_playback_clip();
+        self.invalidate_pose_cache();
+        Ok(())
+    }
+
+    fn validate_expression_apply_preset(
+        &self,
+        payload: &ExpressionApplyPresetPayload,
+    ) -> ValidationResult {
+        const VALID: &[&str] = &["neutral", "happy", "sad", "surprised", "angry"];
+        if VALID.contains(&payload.preset.as_str()) {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("UNKNOWN_PRESET", "unknown expression preset")
+        }
+    }
+
+    fn expression_apply_preset(
+        &mut self,
+        payload: &ExpressionApplyPresetPayload,
+    ) -> Result<(), CommandError> {
+        let expr = match payload.preset.as_str() {
+            "neutral" => Expression::Neutral,
+            "happy" => Expression::Happy,
+            "sad" => Expression::Sad,
+            "surprised" => Expression::Surprised,
+            "angry" => Expression::Angry,
+            _ => return Err(CommandError::Validation("UNKNOWN_PRESET".into())),
+        };
+        self.avatar.expression = expr;
+        self.panel_status.current_expression = expr;
+        self.reblend_face_texture();
+        Ok(())
+    }
+
+    fn validate_expression_set_blend_weight(
+        &self,
+        payload: &ExpressionSetBlendWeightPayload,
+    ) -> ValidationResult {
+        if payload.weight.is_finite() && (0.0..=1.0).contains(&payload.weight) {
+            ValidationResult::valid()
+        } else {
+            ValidationResult::error("INVALID_WEIGHT", "weight must be finite 0..=1")
+        }
+    }
+
+    fn expression_set_blend_weight(
+        &mut self,
+        payload: &ExpressionSetBlendWeightPayload,
+    ) -> Result<(), CommandError> {
+        self.expression_blend_weight = payload.weight;
+        self.reblend_face_texture();
+        Ok(())
+    }
+
+    // ── Stage 36 mesh edit ──────────────────────────────────────────────────────
+
+    fn validate_mesh_move_vertex(&self, payload: &MeshMoveVertexPayload) -> ValidationResult {
+        if !payload.new_position.iter().all(|c| c.is_finite()) {
+            return ValidationResult::error("INVALID_POSITION", "vertex position must be finite");
+        }
+        if (payload.vertex_index as usize) >= self.editable_mesh.positions.len() {
+            return ValidationResult::error(
+                "VERTEX_OUT_OF_RANGE",
+                "vertex_index out of range for the loaded mesh",
+            );
+        }
+        ValidationResult::valid()
+    }
+
+    fn mesh_move_vertex(&mut self, payload: &MeshMoveVertexPayload) -> Result<(), CommandError> {
+        if !self
+            .editable_mesh
+            .move_vertex(payload.vertex_index, payload.new_position)
+        {
+            return Err(CommandError::Runtime(
+                "vertex_index out of range".to_string(),
+            ));
+        }
+        self.mesh_edits_applied += 1;
+        self.upload_editable_mesh_positions();
+        Ok(())
+    }
+
+    fn validate_mesh_move_vertices(&self, payload: &MeshMoveVerticesPayload) -> ValidationResult {
+        if payload.indices.len() != payload.new_positions.len() {
+            return ValidationResult::error("LEN_MISMATCH", "indices/positions length differ");
+        }
+        let n = self.editable_mesh.positions.len() as u32;
+        if payload.indices.iter().any(|&i| i >= n) {
+            return ValidationResult::error("VERTEX_OUT_OF_RANGE", "vertex index out of range");
+        }
+        if !payload
+            .new_positions
+            .iter()
+            .all(|p| p.iter().all(|c| c.is_finite()))
+        {
+            return ValidationResult::error("NON_FINITE", "vertex position not finite");
+        }
+        ValidationResult::valid()
+    }
+
+    fn mesh_move_vertices(&mut self, payload: &MeshMoveVerticesPayload) -> Result<(), CommandError> {
+        for (&idx, &pos) in payload.indices.iter().zip(&payload.new_positions) {
+            self.editable_mesh.move_vertex(idx, pos);
+        }
+        self.mesh_edits_applied += 1;
+        self.upload_editable_mesh_positions();
+        Ok(())
+    }
+
+    fn validate_mesh_generate(&self, payload: &MeshGeneratePayload) -> ValidationResult {
+        if payload.positions.is_empty() {
+            return ValidationResult::error("EMPTY_MESH", "generated mesh has no vertices");
+        }
+        if payload.indices.is_empty() || !payload.indices.len().is_multiple_of(3) {
+            return ValidationResult::error("BAD_INDICES", "indices must be a multiple of 3");
+        }
+        let n = payload.positions.len() as u32;
+        if payload.indices.iter().any(|&i| i >= n) {
+            return ValidationResult::error("INDEX_RANGE", "index out of vertex range");
+        }
+        ValidationResult::valid()
+    }
+
+    fn mesh_generate(&mut self, payload: &MeshGeneratePayload) -> Result<(), CommandError> {
+        // Build a renderer mesh from the generated geometry and install it as a
+        // static, editable body (same path the duck takes).
+        let normals = crate::mesh_gen::compute_normals(&payload.positions, &payload.indices);
+        let vertices: Vec<Vertex> = payload
+            .positions
+            .iter()
+            .zip(&normals)
+            .map(|(p, n)| Vertex::new(*p, *n, [0.0, 0.0]))
+            .collect();
+
+        let (Some(renderer), Some(scene)) = (self.renderer.as_ref(), self.scene.as_ref()) else {
+            // Headless (tests): just update the editable mesh state.
+            self.editable_mesh
+                .set_geometry(payload.positions.clone(), payload.indices.clone());
+            return Ok(());
+        };
+        let mesh = Mesh::from_data(
+            &renderer.gpu.device,
+            "ai_generated",
+            &vertices,
+            &payload.indices,
+            false,
+        );
+        let material = scene.make_material(
+            &renderer.gpu.device,
+            &renderer.gpu.queue,
+            None,
+            [0.7, 0.7, 0.75, 1.0],
+            "ai_generated",
+        );
+        let label = if payload.summary.is_empty() {
+            "AI-generated mesh".to_string()
+        } else {
+            payload.summary.clone()
+        };
+        // Set editable geometry first; enter_static_mode preserves it (the duck
+        // path relies on the same ordering).
+        self.editable_mesh
+            .set_geometry(payload.positions.clone(), payload.indices.clone());
+        self.mesh_uvs = vec![[0.0, 0.0]; payload.positions.len()];
+        self.mesh_texture = None;
+        self.enter_static_mode(mesh, material, label);
+        self.static_asset_id = None;
+        self.sync_scene_graph();
+        Ok(())
+    }
+
+    // ── Stage 30 project commands ──────────────────────────────────────────────
+
+    fn project_save(
+        &mut self,
+        _payload: &commands::ProjectSavePayload,
+    ) -> Result<(), CommandError> {
+        let path = self.current_project_path.clone().ok_or_else(|| {
+            CommandError::Validation("no project path; use project.save_as first".into())
+        })?;
+        let proj = self.build_project_file();
+        let json = proj
+            .to_json()
+            .map_err(|e| CommandError::Serialize(e.to_string()))?;
+        std::fs::write(&path, json).map_err(|e| CommandError::Validation(e.to_string()))?;
+        info!(path = %path.display(), "project saved");
+        self.toast_success("Project saved.", 3);
+        Ok(())
+    }
+
+    fn project_save_as(
+        &mut self,
+        payload: &commands::ProjectSaveAsPayload,
+    ) -> Result<(), CommandError> {
+        let path = PathBuf::from(&payload.path);
+        let proj = self.build_project_file();
+        let json = proj
+            .to_json()
+            .map_err(|e| CommandError::Serialize(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CommandError::Validation(e.to_string()))?;
+        }
+        std::fs::write(&path, json).map_err(|e| CommandError::Validation(e.to_string()))?;
+        self.current_project_path = Some(path.clone());
+        // Record in recent projects.
+        let path_str = path.to_string_lossy().to_string();
+        self.config
+            .editor
+            .recent_projects
+            .retain(|p| p.to_string_lossy() != path_str);
+        self.config.editor.recent_projects.insert(0, path.clone());
+        self.config.editor.recent_projects.truncate(10);
+        info!(path = %path.display(), "project saved as");
+        self.toast_success("Project saved.", 3);
+        Ok(())
+    }
+
+    fn project_open(&mut self, payload: &commands::ProjectOpenPayload) -> Result<(), CommandError> {
+        let path = PathBuf::from(&payload.path);
+        let json = std::fs::read_to_string(&path).map_err(|e| {
+            CommandError::Validation(format!("cannot read '{}': {e}", path.display()))
+        })?;
+        let proj = ProjectFileV1::from_json(&json)
+            .map_err(|e| CommandError::Deserialize(e.to_string()))?;
+
+        // Apply non-GPU state.
+        self.current_character_name = proj.avatar.character_name.clone();
+        self.expression_blend_weight = proj.avatar.expression_blend_weight;
+        if let Ok(()) = self.expression_apply_preset(&ExpressionApplyPresetPayload {
+            preset: proj.avatar.expression_preset.clone(),
+        }) {
+            // expression applied successfully
+        }
+        self.active_pose_id = proj.avatar.active_pose_id.clone();
+        self.active_clip_id = proj.avatar.active_clip_id.clone();
+
+        // Restore bone metadata.
+        for bm in &proj.skeleton.bone_metadata {
+            let meta = self.bone_metadata.entry(bm.bone_id.clone()).or_default();
+            meta.display_name = bm.display_name.clone();
+            meta.translation_locked = bm.translation_locked;
+            meta.rotation_locked = bm.rotation_locked;
+            meta.scale_locked = bm.scale_locked;
+            meta.mirror_bone_id = bm.mirror_bone_id.clone();
+        }
+
+        // Restore poses and clips (replace existing).
+        self.saved_poses = proj
+            .poses
+            .iter()
+            .map(|p| SavedPose {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                created_at: p.created_at.clone(),
+                bone_overrides: p
+                    .bone_overrides
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            BoneOverrideEntry {
+                                translation: v.translation,
+                                rotation: v.rotation,
+                                scale: v.scale,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.saved_clips = proj
+            .clips
+            .iter()
+            .map(|c| SavedClip {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                fps: c.fps,
+                duration_frames: c.duration_frames,
+                looping: c.looping,
+                tracks: c
+                    .tracks
+                    .iter()
+                    .map(|t| crate::clip_io::ClipTrack {
+                        bone_id: t.bone_id.clone(),
+                        keyframes: t
+                            .keyframes
+                            .iter()
+                            .map(|kf| crate::clip_io::ClipKeyframe {
+                                frame: kf.frame,
+                                translation: kf.translation,
+                                rotation: kf.rotation,
+                                scale: kf.scale,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        self.export_options.size = proj.export.export_size;
+        self.export_options.transparent_background = proj.export.export_transparent;
+
+        self.current_project_path = Some(path.clone());
+        // Update recent projects.
+        let path_str = path.to_string_lossy().to_string();
+        self.config
+            .editor
+            .recent_projects
+            .retain(|p| p.to_string_lossy() != path_str);
+        self.config.editor.recent_projects.insert(0, path.clone());
+        self.config.editor.recent_projects.truncate(10);
+
+        info!(path = %path.display(), "project opened");
+        let missing = {
+            let known: Vec<String> = self
+                .catalog
+                .as_ref()
+                .and_then(|c| c.all().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            project_format::validate_project(&proj, &known).missing_asset_ids
+        };
+        if missing.is_empty() {
+            self.toast_success("Project loaded.", 3);
+        } else {
+            self.toast_info(
+                format!("Project loaded ({} missing assets).", missing.len()),
+                5,
+            );
+        }
+        Ok(())
+    }
+
+    fn project_new(&mut self, _payload: &commands::ProjectNewPayload) -> Result<(), CommandError> {
+        self.current_project_path = None;
+        self.current_character_name = "Unnamed Project".to_string();
+        self.toast_success("New project created.", 3);
+        Ok(())
+    }
+
+    fn project_close(
+        &mut self,
+        _payload: &commands::ProjectClosePayload,
+    ) -> Result<(), CommandError> {
+        self.current_project_path = None;
+        self.toast_info("Project closed.", 3);
+        Ok(())
+    }
+
+    fn project_validate(
+        &mut self,
+        payload: &commands::ProjectValidatePayload,
+    ) -> Result<(), CommandError> {
+        let json = std::fs::read_to_string(&payload.path).map_err(|e| {
+            CommandError::Validation(format!("cannot read '{}': {e}", payload.path))
+        })?;
+        let proj = ProjectFileV1::from_json(&json)
+            .map_err(|e| CommandError::Deserialize(e.to_string()))?;
+        let known: Vec<String> = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.all().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let report = project_format::validate_project(&proj, &known);
+        if report.valid {
+            info!(path = %payload.path, "project validated: valid");
+            self.toast_success("Project is valid.", 4);
+        } else {
+            warn!(
+                path = %payload.path,
+                errors = report.errors.len(),
+                "project validated: invalid"
+            );
+            for err in &report.errors {
+                self.toast_error(format!("Validation error: {err}"), 6);
+            }
+        }
+        Ok(())
+    }
+
     fn validate_editor_set_mode(
         &self,
         payload: &commands::EditorSetModePayload,
@@ -3647,6 +7012,93 @@ impl CommandRuntime for App {
         self.config.editor.last_mode = payload.mode;
         self.panel_status.inspector_visible = ui::mode_layout(self.current_mode).show_inspector;
         Ok(())
+    }
+
+    fn preview_command_payload(&self, payload: &CommandPayload) -> Vec<PredictedChange> {
+        match payload {
+            CommandPayload::ExpressionApplyPreset(p) => vec![PredictedChange::new(
+                "avatar.expression",
+                Some(self.avatar.expression.as_save_str().to_string()),
+                p.preset.clone(),
+            )],
+            CommandPayload::ExpressionSetBlendWeight(p) => vec![PredictedChange::new(
+                "expression.blend_weight",
+                Some(format!("{:.2}", self.expression_blend_weight)),
+                format!("{:.2}", p.weight),
+            )],
+            CommandPayload::TransformSetTranslation(p) => {
+                let before = self
+                    .object_overrides
+                    .get(&p.object_id)
+                    .and_then(|o| o.translation)
+                    .map(|t| format!("[{:.2},{:.2},{:.2}]", t[0], t[1], t[2]));
+                vec![PredictedChange::new(
+                    format!("{}.translation", p.object_id),
+                    before,
+                    format!(
+                        "[{:.2},{:.2},{:.2}]",
+                        p.translation[0], p.translation[1], p.translation[2]
+                    ),
+                )]
+            }
+            CommandPayload::TransformSetScale(p) => {
+                let before = self
+                    .object_overrides
+                    .get(&p.object_id)
+                    .and_then(|o| o.scale)
+                    .map(|s| format!("[{:.2},{:.2},{:.2}]", s[0], s[1], s[2]));
+                vec![PredictedChange::new(
+                    format!("{}.scale", p.object_id),
+                    before,
+                    format!("[{:.2},{:.2},{:.2}]", p.scale[0], p.scale[1], p.scale[2]),
+                )]
+            }
+            CommandPayload::TransformReset(p) => {
+                vec![PredictedChange::new(
+                    format!("{}.transform", p.object_id),
+                    Some("overridden".to_string()),
+                    "identity".to_string(),
+                )
+                .with_note("clears all transform overrides")]
+            }
+            CommandPayload::SceneSetVisible(p) => vec![PredictedChange::new(
+                format!("{}.visible", p.object_id),
+                None,
+                p.visible.to_string(),
+            )],
+            CommandPayload::SceneSetLocked(p) => vec![PredictedChange::new(
+                format!("{}.locked", p.object_id),
+                None,
+                p.locked.to_string(),
+            )],
+            CommandPayload::PoseApply(p) => vec![PredictedChange::new(
+                "active_pose",
+                self.active_pose_id.clone(),
+                p.pose_id.clone(),
+            )],
+            CommandPayload::PoseReset(_) => vec![PredictedChange::new(
+                "active_pose",
+                self.active_pose_id.clone(),
+                "none".to_string(),
+            )
+            .with_note("clears all bone overrides")],
+            CommandPayload::AnimationCreateClip(p) => vec![PredictedChange::new(
+                "clips",
+                None,
+                format!("+ '{}'  {}fps {}fr", p.name, p.fps, p.duration_frames),
+            )],
+            CommandPayload::AnimationDeleteClip(p) => vec![PredictedChange::new(
+                format!("clip.{}", p.clip_id),
+                Some("exists".to_string()),
+                "deleted".to_string(),
+            )],
+            CommandPayload::AvatarEquipAsset(p) => vec![PredictedChange::new(
+                format!("avatar.slot.{}", p.slot.label()),
+                self.avatar.equipped(p.slot).map(str::to_string),
+                p.asset_id.clone(),
+            )],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -3712,5 +7164,158 @@ mod tests {
         assert!(json.contains("\"current_mode\": \"material\""));
         assert!(json.contains("\"available_modes\""));
         assert!(json.contains("\"ai\""));
+    }
+
+    #[test]
+    fn mesh_move_vertex_runtime_mutates_and_snapshot_captures_editable_mesh() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.editable_mesh
+            .set_geometry(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], vec![0, 1]);
+
+        // Snapshot taken before the edit must capture the original positions.
+        let before = app.snapshot();
+        match &before {
+            AppSnapshot::Static { editable_mesh, .. } => {
+                assert_eq!(editable_mesh.positions[0], [0.0, 0.0, 0.0]);
+            }
+            _ => panic!("default cube app should snapshot as Static"),
+        }
+
+        let payload = MeshMoveVertexPayload {
+            vertex_index: 0,
+            new_position: [9.0, 9.0, 9.0],
+        };
+        assert!(app.validate_mesh_move_vertex(&payload).valid);
+        app.mesh_move_vertex(&payload).unwrap();
+        assert_eq!(app.editable_mesh.positions[0], [9.0, 9.0, 9.0]);
+
+        // The earlier snapshot is independent of the live state (clone semantics).
+        match &before {
+            AppSnapshot::Static { editable_mesh, .. } => {
+                assert_eq!(editable_mesh.positions[0], [0.0, 0.0, 0.0]);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn mesh_move_vertex_validation_rejects_out_of_range_and_nan() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.editable_mesh
+            .set_geometry(vec![[0.0, 0.0, 0.0]], vec![0]);
+        assert!(!app
+            .validate_mesh_move_vertex(&MeshMoveVertexPayload {
+                vertex_index: 9,
+                new_position: [0.0, 0.0, 0.0],
+            })
+            .valid);
+        assert!(!app
+            .validate_mesh_move_vertex(&MeshMoveVertexPayload {
+                vertex_index: 0,
+                new_position: [f32::NAN, 0.0, 0.0],
+            })
+            .valid);
+    }
+
+    /// Helper: dispatch a mesh.move_vertex command through the real router.
+    fn move_vertex_cmd(app: &mut App, idx: u32, pos: [f32; 3]) {
+        let env = app.command(
+            CommandSource::Ui,
+            CommandPayload::MeshMoveVertex(MeshMoveVertexPayload {
+                vertex_index: idx,
+                new_position: pos,
+            }),
+        );
+        app.execute_command(env).expect("move vertex command");
+    }
+
+    #[test]
+    fn mesh_edit_full_undo_redo_round_trip_through_router() {
+        // Headless App has no renderer, so restore falls through reset_to_cube
+        // (a no-op) and then re-applies the snapshotted editable mesh — exactly
+        // the path real undo takes. This exercises the whole command+snapshot
+        // backbone for two stacked edits.
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.editable_mesh.set_geometry(
+            vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]],
+            vec![0, 1, 2],
+        );
+
+        move_vertex_cmd(&mut app, 0, [9.0, 0.0, 0.0]);
+        move_vertex_cmd(&mut app, 2, [0.0, 0.0, 9.0]);
+        assert_eq!(app.editable_mesh.positions[0], [9.0, 0.0, 0.0]);
+        assert_eq!(app.editable_mesh.positions[2], [0.0, 0.0, 9.0]);
+
+        // Undo the second edit, then the first.
+        let undo = |app: &mut App| {
+            let env = app.command(CommandSource::Ui, CommandPayload::HistoryUndo);
+            app.execute_command(env).expect("undo");
+        };
+        undo(&mut app);
+        assert_eq!(app.editable_mesh.positions[2], [2.0, 2.0, 2.0], "2nd edit undone");
+        assert_eq!(app.editable_mesh.positions[0], [9.0, 0.0, 0.0], "1st edit still applied");
+        undo(&mut app);
+        assert_eq!(app.editable_mesh.positions[0], [0.0, 0.0, 0.0], "1st edit undone");
+
+        // Redo both.
+        let redo = |app: &mut App| {
+            let env = app.command(CommandSource::Ui, CommandPayload::HistoryRedo);
+            app.execute_command(env).expect("redo");
+        };
+        redo(&mut app);
+        assert_eq!(app.editable_mesh.positions[0], [9.0, 0.0, 0.0], "1st edit redone");
+        redo(&mut app);
+        assert_eq!(app.editable_mesh.positions[2], [0.0, 0.0, 9.0], "2nd edit redone");
+    }
+
+    #[test]
+    fn mesh_edit_command_out_of_range_is_rejected_by_router() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.editable_mesh
+            .set_geometry(vec![[0.0, 0.0, 0.0]], vec![0]);
+        let env = app.command(
+            CommandSource::Ui,
+            CommandPayload::MeshMoveVertex(MeshMoveVertexPayload {
+                vertex_index: 7,
+                new_position: [1.0, 1.0, 1.0],
+            }),
+        );
+        // Router validates before executing → command is rejected, mesh untouched.
+        assert!(app.execute_command(env).is_err());
+        assert_eq!(app.editable_mesh.positions[0], [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn static_body_resolves_specific_name_not_avatar_placeholder() {
+        // Regression: a statically-loaded duck must report its catalog/static
+        // name ("Rubber Duck"), not the "Avatar" placeholder that
+        // enter_static_mode sets on current_character_name — otherwise the AI
+        // can't recognise it as a bird/duck.
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.static_asset_id = Some("body_duck_001".to_string());
+        app.static_label = "Rubber Duck".to_string();
+        app.current_character_name = "Avatar".to_string(); // placeholder
+
+        let ctx = app.build_live_context();
+        assert_eq!(
+            ctx.loaded_asset_name, "Rubber Duck",
+            "static body should resolve its specific name"
+        );
+        // And that name must be recognised as a bird.
+        assert_eq!(
+            ai_contract::detect_character(&[ctx.loaded_asset_name.as_str()]),
+            ai_contract::CharacterType::Bird
+        );
+    }
+
+    #[test]
+    fn mesh_edits_applied_counter_tracks_successful_moves() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.editable_mesh
+            .set_geometry(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], vec![0, 1]);
+        assert_eq!(app.mesh_edits_applied, 0);
+        move_vertex_cmd(&mut app, 0, [5.0, 0.0, 0.0]);
+        move_vertex_cmd(&mut app, 1, [0.0, 5.0, 0.0]);
+        assert_eq!(app.mesh_edits_applied, 2);
     }
 }

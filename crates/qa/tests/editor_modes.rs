@@ -26,6 +26,10 @@ fn agent_capture_writes_latest_editor_mode_json() {
         .get("available_modes")
         .and_then(Value::as_array)
         .expect("available_modes");
-    assert_eq!(modes.len(), 11);
+    assert_eq!(modes.len(), 12);
     assert!(modes.iter().any(|mode| mode.as_str() == Some("asset")));
+    assert!(
+        modes.iter().any(|mode| mode.as_str() == Some("mesh_edit")),
+        "stage 36 mesh_edit mode should be listed"
+    );
 }

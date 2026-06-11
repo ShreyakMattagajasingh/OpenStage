@@ -1,4 +1,8 @@
-//! Catppuccin Mocha theme tokens for Avatar Studio.
+//! Crisp monochrome theme tokens for Avatar Studio.
+//!
+//! High-contrast near-black + neutral greys with a bright near-white accent —
+//! a clean, geometric, monochrome look. No coloured chrome: colour is reserved
+//! for the 3D content and the few semantic states (success/warning/error).
 
 use egui::{style::WidgetVisuals, Color32, Margin, Rounding, Stroke, TextStyle, Vec2, Visuals};
 
@@ -32,29 +36,33 @@ pub mod space {
 }
 
 pub mod radius {
-    pub const SM: f32 = 4.0;
-    pub const MD: f32 = 6.0;
-    pub const LG: f32 = 8.0;
+    pub const SM: f32 = 3.0;
+    pub const MD: f32 = 4.0;
+    pub const LG: f32 = 6.0;
 }
 
 pub const TOKENS: Tokens = Tokens {
-    bg: Color32::from_rgb(0x1e, 0x1e, 0x2e),
-    panel: Color32::from_rgb(0x24, 0x25, 0x36),
-    surface: Color32::from_rgb(0x2d, 0x2e, 0x42),
-    surface_hover: Color32::from_rgb(0x38, 0x3a, 0x50),
-    surface_active: Color32::from_rgb(0x45, 0x47, 0x5a),
-    border: Color32::from_rgb(0x43, 0x45, 0x58),
-    divider: Color32::from_rgb(0x31, 0x32, 0x44),
-    text: Color32::from_rgb(0xcd, 0xd6, 0xf4),
-    text_muted: Color32::from_rgb(0xa6, 0xad, 0xc8),
-    text_subtle: Color32::from_rgb(0x7f, 0x84, 0x9c),
-    text_on_accent: Color32::from_rgb(0x1e, 0x1e, 0x2e),
-    accent: Color32::from_rgb(0x89, 0xb4, 0xfa),
-    accent_hover: Color32::from_rgb(0xa5, 0xc4, 0xfb),
-    accent_active: Color32::from_rgb(0xb4, 0xbe, 0xfe),
-    success: Color32::from_rgb(0xa6, 0xe3, 0xa1),
-    warning: Color32::from_rgb(0xf9, 0xe2, 0xaf),
-    error: Color32::from_rgb(0xf3, 0x8b, 0xa8),
+    // Near-black canvas with cool neutral greys — crisp, monochrome.
+    bg: Color32::from_rgb(0x0b, 0x0b, 0x0d),
+    panel: Color32::from_rgb(0x13, 0x13, 0x16),
+    surface: Color32::from_rgb(0x1b, 0x1b, 0x1f),
+    surface_hover: Color32::from_rgb(0x26, 0x26, 0x2b),
+    surface_active: Color32::from_rgb(0x33, 0x33, 0x3a),
+    border: Color32::from_rgb(0x3c, 0x3c, 0x45),
+    divider: Color32::from_rgb(0x22, 0x22, 0x27),
+    // Bright, high-contrast text.
+    text: Color32::from_rgb(0xf3, 0xf4, 0xf6),
+    text_muted: Color32::from_rgb(0xb6, 0xb8, 0xc0),
+    text_subtle: Color32::from_rgb(0x82, 0x84, 0x8d),
+    text_on_accent: Color32::from_rgb(0x0b, 0x0b, 0x0d),
+    // Monochrome accent: a bright near-white for highlights/selection.
+    accent: Color32::from_rgb(0xe7, 0xe9, 0xee),
+    accent_hover: Color32::from_rgb(0xf3, 0xf4, 0xf6),
+    accent_active: Color32::from_rgb(0xff, 0xff, 0xff),
+    // Semantic states keep just enough colour to read at a glance.
+    success: Color32::from_rgb(0x7e, 0xd4, 0x9a),
+    warning: Color32::from_rgb(0xe6, 0xc4, 0x6a),
+    error: Color32::from_rgb(0xe8, 0x7d, 0x88),
 };
 
 pub fn apply(ctx: &egui::Context) {
@@ -67,8 +75,10 @@ pub fn apply(ctx: &egui::Context) {
     visuals.extreme_bg_color = t.bg;
     visuals.code_bg_color = t.panel;
     visuals.hyperlink_color = t.accent;
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x89, 0xb4, 0xfa, 0x33);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x24);
     visuals.selection.stroke = Stroke::new(1.0, t.accent);
+    // Crisp 1px window/panel borders.
+    visuals.window_stroke = Stroke::new(1.0, t.border);
     visuals.widgets.noninteractive = WidgetVisuals {
         bg_fill: t.panel,
         weak_bg_fill: t.panel,
@@ -80,7 +90,8 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.inactive = WidgetVisuals {
         bg_fill: t.surface,
         weak_bg_fill: t.surface,
-        bg_stroke: Stroke::NONE,
+        // A faint border gives every control a crisp, defined edge.
+        bg_stroke: Stroke::new(1.0, t.divider),
         rounding: Rounding::same(radius::MD),
         fg_stroke: Stroke::new(1.0, t.text),
         expansion: 0.0,
@@ -110,7 +121,8 @@ pub fn apply(ctx: &egui::Context) {
     style.spacing.interact_size.y = 22.0;
     style.spacing.window_margin = Margin::same(space::S2);
     style.interaction.tooltip_delay = 0.3;
-    style.animation_time = 0.18;
+    // Snappier transitions read as "crisp".
+    style.animation_time = 0.09;
     style.text_styles.insert(
         TextStyle::Heading,
         egui::FontId::new(21.0, egui::FontFamily::Proportional),
@@ -128,12 +140,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_are_in_expected_range() {
-        assert!(relative_luminance(TOKENS.text) >= 0.7);
-        assert!(relative_luminance(TOKENS.bg) <= 0.2);
-        let spread =
-            TOKENS.accent.b().max(TOKENS.accent.r()) - TOKENS.accent.r().min(TOKENS.accent.b());
-        assert!(spread > 70);
+    fn tokens_are_crisp_monochrome() {
+        // High-contrast: bright text, near-black canvas, bright accent.
+        assert!(relative_luminance(TOKENS.text) >= 0.85, "text must be bright");
+        assert!(relative_luminance(TOKENS.bg) <= 0.08, "bg must be near-black");
+        assert!(relative_luminance(TOKENS.accent) >= 0.8, "accent must be bright");
+        // Monochrome: the accent has almost no colour spread (it's a neutral).
+        let max = TOKENS.accent.r().max(TOKENS.accent.g()).max(TOKENS.accent.b());
+        let min = TOKENS.accent.r().min(TOKENS.accent.g()).min(TOKENS.accent.b());
+        assert!(max - min <= 24, "accent should be near-neutral grey/white");
     }
 
     #[test]

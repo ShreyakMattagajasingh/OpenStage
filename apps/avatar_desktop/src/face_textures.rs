@@ -214,6 +214,34 @@ fn draw_parabola(img: &mut RgbaImage, cx: i32, cy: i32, half_w: i32, amp: f32, c
     }
 }
 
+/// Alpha-lerp two same-size RGBA8 images: `result = base*(1-w) + target*w`.
+///
+/// `weight = 0.0` returns a copy of `base`; `weight = 1.0` returns `target`.
+/// The input images must be the same dimensions; they are clamped to `SIZE`×`SIZE`.
+pub fn blend_face_images(base: &DynamicImage, target: &DynamicImage, weight: f32) -> DynamicImage {
+    let w = weight.clamp(0.0, 1.0);
+    let base_buf = base.to_rgba8();
+    let tgt_buf = target.to_rgba8();
+    let mut out: RgbaImage = ImageBuffer::new(SIZE, SIZE);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let b = base_buf.get_pixel(x, y);
+            let t = tgt_buf.get_pixel(x, y);
+            let r = lerp_u8(b[0], t[0], w);
+            let g = lerp_u8(b[1], t[1], w);
+            let bl = lerp_u8(b[2], t[2], w);
+            let a = lerp_u8(b[3], t[3], w);
+            out.put_pixel(x, y, Rgba([r, g, bl, a]));
+        }
+    }
+    DynamicImage::ImageRgba8(out)
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t).round() as u8
+}
+
 /// Marker so we don't drop the import on test-free builds.
 #[allow(dead_code)]
 const _MARK: Rgba<u8> = TRANSPARENT;
@@ -221,6 +249,42 @@ const _MARK: Rgba<u8> = TRANSPARENT;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_face_images_neutral_weight_returns_base() {
+        let base = generate(Expression::Neutral);
+        let target = generate(Expression::Happy);
+        let blended = blend_face_images(&base, &target, 0.0);
+        let base_buf = base.to_rgba8();
+        let blended_buf = blended.to_rgba8();
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                assert_eq!(
+                    base_buf.get_pixel(x, y),
+                    blended_buf.get_pixel(x, y),
+                    "pixel ({x},{y}) should match base at weight=0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blend_face_images_full_weight_returns_target() {
+        let base = generate(Expression::Neutral);
+        let target = generate(Expression::Angry);
+        let blended = blend_face_images(&base, &target, 1.0);
+        let tgt_buf = target.to_rgba8();
+        let blended_buf = blended.to_rgba8();
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                assert_eq!(
+                    tgt_buf.get_pixel(x, y),
+                    blended_buf.get_pixel(x, y),
+                    "pixel ({x},{y}) should match target at weight=1"
+                );
+            }
+        }
+    }
 
     #[test]
     fn all_five_generate_distinct_pixels() {

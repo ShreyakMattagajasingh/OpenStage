@@ -1,8 +1,6 @@
-//! SQLite-backed asset catalog. Schema is created on first connection.
-//!
-//! Tag and compatibility lists are stored as JSON strings — searching inside
-//! them is out of scope for Phase 3b. Phase 12 may move them to a join table
-//! once we have tag-driven filtering in the UI.
+//! SQLite-backed asset catalog. Schema is created on first connection; v2
+//! columns are added via `ALTER TABLE … ADD COLUMN` migration on open so that
+//! existing v1 databases upgrade transparently.
 
 use std::path::Path;
 
@@ -10,14 +8,15 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
-use crate::metadata::{AssetCategory, AssetMeta};
+use crate::metadata::{AssetCategory, AssetMeta, AssetVisualMeta, AttachmentRule, ColorSlotMeta};
 
 pub struct Catalog {
     conn: Connection,
 }
 
 impl Catalog {
-    /// Open (or create) the catalog at `path`. Ensures the schema exists.
+    /// Open (or create) the catalog at `path`. Ensures the v1 schema exists and
+    /// applies the v2 column migration if necessary.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -25,7 +24,9 @@ impl Catalog {
         }
         let conn =
             Connection::open(path).with_context(|| format!("open sqlite at {}", path.display()))?;
-        conn.execute_batch(SCHEMA).context("apply catalog schema")?;
+        conn.execute_batch(SCHEMA_V1)
+            .context("apply catalog v1 schema")?;
+        migrate_v2(&conn);
         debug!(path = %path.display(), "asset catalog opened");
         Ok(Self { conn })
     }
@@ -44,6 +45,26 @@ impl Catalog {
                 let tags_json = serde_json::to_string(&a.tags).unwrap_or_else(|_| "[]".into());
                 let compat_body_json =
                     serde_json::to_string(&a.compatible_body_types).unwrap_or_else(|_| "[]".into());
+                let semantic_tags_json =
+                    serde_json::to_string(&a.semantic_tags).unwrap_or_else(|_| "[]".into());
+                let prompt_synonyms_json =
+                    serde_json::to_string(&a.prompt_synonyms).unwrap_or_else(|_| "[]".into());
+                let style_tags_json =
+                    serde_json::to_string(&a.style_tags).unwrap_or_else(|_| "[]".into());
+                let compatible_slots_json =
+                    serde_json::to_string(&a.compatible_slots).unwrap_or_else(|_| "[]".into());
+                let conflicts_with_json =
+                    serde_json::to_string(&a.conflicts_with).unwrap_or_else(|_| "[]".into());
+                let color_slots_json =
+                    serde_json::to_string(&a.color_slots).unwrap_or_else(|_| "[]".into());
+                let attachment_rules_json =
+                    serde_json::to_string(&a.attachment_rules).unwrap_or_else(|_| "[]".into());
+                let generation_hints_json =
+                    serde_json::to_string(&a.generation_hints).unwrap_or_else(|_| "[]".into());
+                let visual_json = a
+                    .visual
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok());
 
                 stmt.execute(params![
                     a.id,
@@ -59,6 +80,17 @@ impl Catalog {
                     a.version as i64,
                     tags_json,
                     compat_body_json,
+                    // v2 columns
+                    a.version as i64, // schema_version mirrors version
+                    semantic_tags_json,
+                    prompt_synonyms_json,
+                    style_tags_json,
+                    compatible_slots_json,
+                    conflicts_with_json,
+                    color_slots_json,
+                    visual_json,
+                    attachment_rules_json,
+                    generation_hints_json,
                 ])?;
                 count += 1;
             }
@@ -70,27 +102,48 @@ impl Catalog {
     pub fn all(&self) -> Result<Vec<AssetMeta>> {
         let mut stmt = self.conn.prepare(SELECT_ALL_SQL)?;
         let rows = stmt.query_map([], row_to_meta)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        rows.map(|r| r.map_err(anyhow::Error::from)).collect()
     }
 
     pub fn by_category(&self, cat: AssetCategory) -> Result<Vec<AssetMeta>> {
         let mut stmt = self.conn.prepare(SELECT_BY_CATEGORY_SQL)?;
         let rows = stmt.query_map(params![cat.as_sql_str()], row_to_meta)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        rows.map(|r| r.map_err(anyhow::Error::from)).collect()
     }
 
     pub fn find(&self, id: &str) -> Result<Option<AssetMeta>> {
         let mut stmt = self.conn.prepare(SELECT_BY_ID_SQL)?;
         Ok(stmt.query_row(params![id], row_to_meta).optional()?)
     }
+}
+
+/// Apply the v2 column migration. Each `ALTER TABLE ADD COLUMN` is tried and
+/// silently ignored if the column already exists (SQLite returns a "duplicate
+/// column" error in that case).
+fn migrate_v2(conn: &Connection) {
+    let migrations = [
+        "ALTER TABLE assets ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE assets ADD COLUMN semantic_tags_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE assets ADD COLUMN prompt_synonyms_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE assets ADD COLUMN style_tags_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE assets ADD COLUMN compatible_slots_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE assets ADD COLUMN conflicts_with_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE assets ADD COLUMN color_slots_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE assets ADD COLUMN visual_json TEXT",
+        "ALTER TABLE assets ADD COLUMN attachment_rules_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE assets ADD COLUMN generation_hints_json TEXT NOT NULL DEFAULT '[]'",
+    ];
+    for sql in &migrations {
+        let _ = conn.execute_batch(sql); // ignore "duplicate column" errors
+    }
+}
+
+fn get_json_vec<T: serde::de::DeserializeOwned>(row: &rusqlite::Row<'_>, col: &str) -> Vec<T> {
+    row.get::<_, Option<String>>(col)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetMeta> {
@@ -118,6 +171,13 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetMeta> {
     let compatible_body_types: Vec<String> =
         serde_json::from_str(&compat_body_json).unwrap_or_default();
 
+    // v2 columns (may not exist in very old DBs — use fallback via get_json_vec)
+    let visual: Option<AssetVisualMeta> = row
+        .get::<_, Option<String>>("visual_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
     Ok(AssetMeta {
         id: row.get("id")?,
         display_name: row.get("display_name")?,
@@ -130,10 +190,20 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetMeta> {
         compatible_skeleton: row.get("compatible_skeleton")?,
         tags,
         version: row.get::<_, i64>("version")? as u32,
+        // v2
+        semantic_tags: get_json_vec(row, "semantic_tags_json"),
+        prompt_synonyms: get_json_vec(row, "prompt_synonyms_json"),
+        style_tags: get_json_vec(row, "style_tags_json"),
+        compatible_slots: get_json_vec(row, "compatible_slots_json"),
+        conflicts_with: get_json_vec(row, "conflicts_with_json"),
+        color_slots: get_json_vec::<ColorSlotMeta>(row, "color_slots_json"),
+        attachment_rules: get_json_vec::<AttachmentRule>(row, "attachment_rules_json"),
+        generation_hints: get_json_vec(row, "generation_hints_json"),
+        visual,
     })
 }
 
-const SCHEMA: &str = r#"
+const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS assets (
     id              TEXT PRIMARY KEY NOT NULL,
     display_name    TEXT NOT NULL,
@@ -156,47 +226,40 @@ const UPSERT_SQL: &str = r#"
 INSERT INTO assets (
     id, display_name, category, model, thumbnail,
     supports_color, default_color_r, default_color_g, default_color_b,
-    compatible_skeleton, version, tags_json, compat_body_json
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+    compatible_skeleton, version, tags_json, compat_body_json,
+    schema_version, semantic_tags_json, prompt_synonyms_json, style_tags_json,
+    compatible_slots_json, conflicts_with_json, color_slots_json, visual_json,
+    attachment_rules_json, generation_hints_json
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
+)
 ON CONFLICT(id) DO UPDATE SET
-    display_name        = excluded.display_name,
-    category            = excluded.category,
-    model               = excluded.model,
-    thumbnail           = excluded.thumbnail,
-    supports_color      = excluded.supports_color,
-    default_color_r     = excluded.default_color_r,
-    default_color_g     = excluded.default_color_g,
-    default_color_b     = excluded.default_color_b,
-    compatible_skeleton = excluded.compatible_skeleton,
-    version             = excluded.version,
-    tags_json           = excluded.tags_json,
-    compat_body_json    = excluded.compat_body_json
+    display_name            = excluded.display_name,
+    category                = excluded.category,
+    model                   = excluded.model,
+    thumbnail               = excluded.thumbnail,
+    supports_color          = excluded.supports_color,
+    default_color_r         = excluded.default_color_r,
+    default_color_g         = excluded.default_color_g,
+    default_color_b         = excluded.default_color_b,
+    compatible_skeleton     = excluded.compatible_skeleton,
+    version                 = excluded.version,
+    tags_json               = excluded.tags_json,
+    compat_body_json        = excluded.compat_body_json,
+    schema_version          = excluded.schema_version,
+    semantic_tags_json      = excluded.semantic_tags_json,
+    prompt_synonyms_json    = excluded.prompt_synonyms_json,
+    style_tags_json         = excluded.style_tags_json,
+    compatible_slots_json   = excluded.compatible_slots_json,
+    conflicts_with_json     = excluded.conflicts_with_json,
+    color_slots_json        = excluded.color_slots_json,
+    visual_json             = excluded.visual_json,
+    attachment_rules_json   = excluded.attachment_rules_json,
+    generation_hints_json   = excluded.generation_hints_json
 "#;
 
-const SELECT_COLUMNS: &str = "id, display_name, category, model, thumbnail, \
-    supports_color, default_color_r, default_color_g, default_color_b, \
-    compatible_skeleton, version, tags_json, compat_body_json";
-
-// Use lazy formatting via const strings — these are tiny.
-const SELECT_ALL_SQL: &str = "SELECT id, display_name, category, model, thumbnail, \
-    supports_color, default_color_r, default_color_g, default_color_b, \
-    compatible_skeleton, version, tags_json, compat_body_json \
-    FROM assets ORDER BY display_name";
-
-const SELECT_BY_CATEGORY_SQL: &str = "SELECT id, display_name, category, model, thumbnail, \
-    supports_color, default_color_r, default_color_g, default_color_b, \
-    compatible_skeleton, version, tags_json, compat_body_json \
-    FROM assets WHERE category = ?1 ORDER BY display_name";
-
-const SELECT_BY_ID_SQL: &str = "SELECT id, display_name, category, model, thumbnail, \
-    supports_color, default_color_r, default_color_g, default_color_b, \
-    compatible_skeleton, version, tags_json, compat_body_json \
-    FROM assets WHERE id = ?1";
-
-#[allow(dead_code)]
-fn _select_columns_consistency_check() {
-    // If you grep for unused constants: `SELECT_COLUMNS` is a doc anchor — the
-    // three SELECT statements should mirror it exactly. Compiler unused-const
-    // warning would mask drift; this stub keeps it alive.
-    let _ = SELECT_COLUMNS;
-}
+const SELECT_ALL_SQL: &str = "SELECT * FROM assets ORDER BY display_name";
+const SELECT_BY_CATEGORY_SQL: &str =
+    "SELECT * FROM assets WHERE category = ?1 ORDER BY display_name";
+const SELECT_BY_ID_SQL: &str = "SELECT * FROM assets WHERE id = ?1";

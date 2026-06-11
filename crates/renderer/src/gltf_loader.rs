@@ -26,6 +26,14 @@ pub struct LoadedGlb {
     pub is_skinned: bool,
     pub animation_clips: Vec<AnimationClip>,
     pub warnings: Vec<String>,
+    /// Stage 36 — CPU-side merged geometry for Mesh Edit mode. `cpu_positions`
+    /// is one entry per vertex (same order as the GPU buffer); `cpu_indices`
+    /// is the triangle index list.
+    pub cpu_positions: Vec<[f32; 3]>,
+    pub cpu_indices: Vec<u32>,
+    /// Stage 37 — per-vertex texture coordinates (parallel to `cpu_positions`),
+    /// used to sample the base-colour texture for mesh-part recognition.
+    pub cpu_uvs: Vec<[f32; 2]>,
 }
 
 /// Load a glTF/GLB file. Returns the merged triangle mesh, optional first
@@ -219,6 +227,9 @@ pub fn load_glb(device: &wgpu::Device, path: &Path) -> Result<LoadedGlb> {
         "loaded GLB"
     );
 
+    let cpu_positions = crate::mesh::positions_of(&vertices);
+    let cpu_uvs: Vec<[f32; 2]> = vertices.iter().map(|v| v.uv).collect();
+    let cpu_indices = indices.clone();
     Ok(LoadedGlb {
         mesh: Mesh::from_data(device, &label, &vertices, &indices, is_skinned),
         base_color_image,
@@ -226,6 +237,9 @@ pub fn load_glb(device: &wgpu::Device, path: &Path) -> Result<LoadedGlb> {
         is_skinned,
         animation_clips,
         warnings,
+        cpu_positions,
+        cpu_indices,
+        cpu_uvs,
     })
 }
 

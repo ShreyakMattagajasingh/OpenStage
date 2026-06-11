@@ -1,0 +1,11 @@
+{
+  "id": "body_helicopter_001",
+  "displayName": "Helicopter",
+  "category": "body",
+  "model": "avatars/bodies/helicopter.glb",
+  "thumbnail": null,
+  "supportsColor": false,
+  "compatibleSkeleton": null,
+  "tags": ["sample", "vehicle", "non-humanoid"],
+  "version": 1
+}

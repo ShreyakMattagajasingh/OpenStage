@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+use animation::Skeleton;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -231,6 +232,18 @@ pub struct SceneGraph {
     pub selection: SceneSelection,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkeletonValidationReport {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl SkeletonValidationReport {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
 impl SceneGraph {
     pub fn new() -> Self {
         Self::default()
@@ -413,6 +426,31 @@ impl SceneGraph {
         Ok(prev)
     }
 
+    pub fn set_metadata(
+        &mut self,
+        id: &SceneId,
+        key: impl Into<String>,
+        value: Value,
+    ) -> Result<Option<Value>, SceneError> {
+        let obj = self
+            .objects
+            .get_mut(id)
+            .ok_or_else(|| SceneError::ObjectNotFound(id.clone()))?;
+        Ok(obj.metadata.insert(key.into(), value))
+    }
+
+    pub fn remove_metadata(
+        &mut self,
+        id: &SceneId,
+        key: &str,
+    ) -> Result<Option<Value>, SceneError> {
+        let obj = self
+            .objects
+            .get_mut(id)
+            .ok_or_else(|| SceneError::ObjectNotFound(id.clone()))?;
+        Ok(obj.metadata.remove(key))
+    }
+
     pub fn list_children(&self, id: &SceneId) -> Vec<&SceneObject> {
         self.children
             .get(id)
@@ -516,6 +554,95 @@ impl SceneGraph {
 
     pub fn to_json_pretty(&self) -> serde_json::Result<String> {
         serde_json::to_string_pretty(self)
+    }
+
+    pub fn validate_skeleton(
+        &self,
+        skeleton_id: &SceneId,
+    ) -> Result<SkeletonValidationReport, SceneError> {
+        let skeleton = self
+            .objects
+            .get(skeleton_id)
+            .ok_or_else(|| SceneError::ObjectNotFound(skeleton_id.clone()))?;
+        if skeleton.kind != SceneObjectKind::Skeleton {
+            return Err(SceneError::ObjectNotFound(skeleton_id.clone()));
+        }
+
+        let descendants = self.list_descendants(skeleton_id);
+        let mut bones = Vec::new();
+        let mut attachments = Vec::new();
+        for id in descendants {
+            if let Some(object) = self.objects.get(&id) {
+                match object.kind {
+                    SceneObjectKind::Bone => bones.push(object),
+                    SceneObjectKind::AttachmentPoint => attachments.push(object),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut report = SkeletonValidationReport::default();
+        let bone_ids: BTreeSet<_> = bones
+            .iter()
+            .map(|bone| bone.id.as_str().to_string())
+            .collect();
+        let bone_names: BTreeSet<_> = bones
+            .iter()
+            .map(|bone| {
+                bone.metadata
+                    .get("bone_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&bone.name)
+                    .to_string()
+            })
+            .collect();
+
+        for required in Skeleton::MVP_BONE_NAMES {
+            if !bone_names.contains(*required) {
+                report
+                    .errors
+                    .push(format!("missing required bone '{required}'"));
+            }
+        }
+
+        for bone in &bones {
+            if let Some(mirror_id) = bone.metadata.get("mirror_bone").and_then(Value::as_str) {
+                if !bone_ids.contains(mirror_id) {
+                    report.warnings.push(format!(
+                        "bone '{}' references missing mirror bone '{}'",
+                        bone.id, mirror_id
+                    ));
+                }
+            }
+        }
+
+        for attachment in attachments {
+            let parent_is_bone = attachment
+                .parent
+                .as_ref()
+                .and_then(|parent| self.objects.get(parent))
+                .is_some_and(|parent| parent.kind == SceneObjectKind::Bone);
+            if !parent_is_bone {
+                report.errors.push(format!(
+                    "attachment '{}' is not parented to a bone",
+                    attachment.id
+                ));
+            }
+            let compatible_slots = attachment
+                .metadata
+                .get("compatible_slots")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if compatible_slots.is_empty() {
+                report.errors.push(format!(
+                    "attachment '{}' has no compatible slots",
+                    attachment.id
+                ));
+            }
+        }
+
+        Ok(report)
     }
 }
 
@@ -856,5 +983,90 @@ mod tests {
             graph.get_object(&avatar_id).unwrap().transform,
             SceneTransform::default()
         );
+    }
+
+    #[test]
+    fn metadata_round_trip_returns_previous_value() {
+        let mut graph = SceneGraph::new();
+        graph
+            .insert(object("bone_head", SceneObjectKind::Bone))
+            .unwrap();
+        let bone_id = id("bone_head");
+        let prev = graph
+            .set_metadata(&bone_id, "display_name", json!("Head"))
+            .unwrap();
+        assert!(prev.is_none());
+        let prev = graph
+            .set_metadata(&bone_id, "display_name", json!("Head Bone"))
+            .unwrap();
+        assert_eq!(prev, Some(json!("Head")));
+        let removed = graph.remove_metadata(&bone_id, "display_name").unwrap();
+        assert_eq!(removed, Some(json!("Head Bone")));
+    }
+
+    #[test]
+    fn validate_skeleton_reports_missing_bones() {
+        let mut graph = SceneGraph::new();
+        graph
+            .insert(object("avatar_001", SceneObjectKind::Avatar))
+            .unwrap();
+        graph
+            .insert(
+                object("skeleton_avatar_001", SceneObjectKind::Skeleton)
+                    .with_parent("avatar_001")
+                    .unwrap(),
+            )
+            .unwrap();
+        graph
+            .insert(
+                object("bone_root", SceneObjectKind::Bone)
+                    .with_parent("skeleton_avatar_001")
+                    .unwrap()
+                    .with_metadata("bone_name", json!("root")),
+            )
+            .unwrap();
+
+        let report = graph.validate_skeleton(&id("skeleton_avatar_001")).unwrap();
+        assert!(!report.errors.is_empty());
+        assert!(report.errors.iter().any(|err| err.contains("hips")));
+    }
+
+    #[test]
+    fn validate_skeleton_accepts_complete_mvp_and_attachment() {
+        let mut graph = SceneGraph::new();
+        graph
+            .insert(object("avatar_001", SceneObjectKind::Avatar))
+            .unwrap();
+        graph
+            .insert(
+                object("skeleton_avatar_001", SceneObjectKind::Skeleton)
+                    .with_parent("avatar_001")
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut parent = "skeleton_avatar_001".to_string();
+        for bone_name in Skeleton::MVP_BONE_NAMES {
+            let id = format!("bone_{bone_name}");
+            graph
+                .insert(
+                    object(id.as_str(), SceneObjectKind::Bone)
+                        .with_parent(parent.as_str())
+                        .unwrap()
+                        .with_metadata("bone_name", json!(bone_name)),
+                )
+                .unwrap();
+            parent = id;
+        }
+        graph
+            .insert(
+                object("attach_hat_001", SceneObjectKind::AttachmentPoint)
+                    .with_parent("bone_head")
+                    .unwrap()
+                    .with_metadata("compatible_slots", json!(["hat"])),
+            )
+            .unwrap();
+
+        let report = graph.validate_skeleton(&id("skeleton_avatar_001")).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
 }

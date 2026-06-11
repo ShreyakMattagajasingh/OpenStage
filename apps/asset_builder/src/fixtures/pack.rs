@@ -97,7 +97,7 @@ pub fn generate(workspace_root: &Path) -> Result<()> {
             compatible_body_types: vec!["body_phase4_rig_001".to_string()],
             compatible_skeleton: Some(animation::Skeleton::AVATAR_SKELETON_V1.to_string()),
             tags: spec.tags.iter().map(|tag| (*tag).to_string()).collect(),
-            version: 1,
+            ..AssetMeta::default()
         };
 
         let meta_path = paths::metadata_path(workspace_root, spec.id);

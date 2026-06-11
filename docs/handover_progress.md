@@ -1,6 +1,1306 @@
 # Avatar Studio Handover / Progress Check
 
-Last updated: 2026-05-17
+Last updated: 2026-05-30
+
+## Proportional sculpting + completeness/AI-friendliness pass (Claude Opus, 2026-05-30)
+
+**Direction correction:** the goal is NOT AI-generated proxy meshes — it's editing
+the EXACT loaded mesh. The user wants to load any GLB and manually sculpt it
+(e.g. "make a face fatter/thinner").
+
+**Proportional editing (soft selection)** — `mesh_edit.rs`:
+- `falloff(t)` smooth bell `(1-t²)²`; `bbox_diagonal(positions)`;
+  `proportional_offsets(positions, anchor, world_delta, radius)` → moves a whole
+  region with falloff (radius 0 = single vertex). 4 unit tests.
+- New command `mesh.move_vertices {indices, new_positions}` (undoable, router
+  validate+execute+tests). App `mesh_edit_proportional_moves` drives both live
+  preview and the committed command; brush radius = `mesh_edit_brush_frac` ×
+  bbox diagonal (scale-independent). UI: "Brush radius" slider in Mesh Edit.
+
+**AI-friendliness:** `build_system_prompt` now has an **APP GUIDE** section
+listing every mode + its concrete controls (incl. Mesh Edit sculpting), so the
+AI gives accurate "how do I X" guidance instead of hallucinating. Test:
+`prompt_app_guide_describes_modes_and_sculpting`.
+
+**Intuitiveness:** Mesh Edit panel reordered — manual sculpt (vertices + brush)
+is primary; AI generation moved into a collapsed "experimental — replaces model"
+header (it was confusingly replacing the real mesh).
+
+**Completeness:** `EditorMode::coming_soon_stage` returned stale `Some(stage)`
+for Rig/Pose/Animation (all implemented) → now `None` for all, with a
+`debug_assert!` guard. Helicopter added to catalog (`metadata/helicopter.json`);
+`detect_character` recognises helicopter/aircraft/rotor/fuselage → Vehicle
+(dropped risky substrings; guarded with a clothing false-positive test).
+
+287 unit tests, 24 QA tests, clippy clean.
+
+## AI Mesh Generation (Generate Mesh button) shipped (Claude Opus, 2026-05-30)
+
+A "Generate Mesh from Model" button in the Mesh Edit panel: the in-app LLM reads
+the loaded model's detected structure (Stage 37 parts + character) and places
+**primitives** the app tessellates into an editable mesh. Iterative refine box
+("make the beak longer") re-prompts the AI. Reliable because the LLM emits a few
+shaped primitives, not hundreds of raw verts.
+
+**New `apps/avatar_desktop/src/mesh_gen.rs`** (pure, 18 unit tests):
+- `Shape` (Box/Ellipsoid/Sphere/Cone/Cylinder) + `Primitive {shape,part,center,size,axis}`.
+- `tessellate(primitive)` → low-poly `GeneratedMesh{positions,indices}`
+  (box/ellipsoid/sphere/cone/cylinder; outward normals via original winding).
+- `assemble(&[Primitive])` merges with index offset.
+- `compute_normals(positions,indices)` smooth per-vertex normals.
+- `parse_primitives(raw_text)` extracts + validates the AI's JSON (rejects
+  unknown shapes, non-finite, non-positive size; accepts size or radius).
+- `build_generation_prompt(character, asset_name, parts)` — asks for the
+  primitive list, seeded with detected part bboxes.
+
+**Command `mesh.generate {positions,indices,summary}`** (commands crate, undoable,
+router validate+execute+tests). App `mesh_generate` runtime builds a renderer
+`Mesh` (flat material) + installs it as a static editable body (same path as the
+duck), so generated geometry is immediately vertex-editable.
+
+**App wiring:** separate `mesh_gen_pending` background slot (keeps geometry JSON
+out of chat); `handle_mesh_generate(extra)` builds the prompt + sends; 
+`poll_mesh_gen_response` parses → assembles → dispatches `mesh.generate`. UI:
+`GenerateMeshFromModel(Option<String>)` + refine text field in
+`draw_mesh_edit_section`; panel shows detected character + part count.
+
+QA: `latest_mesh_gen.json` (deterministic assemble smoke test, no AI call) +
+`crates/qa/tests/mesh_gen.rs`. 278 unit tests, clippy clean.
+
+NOTE: quality is low-poly/blocky by design — refine by dragging verts or via the
+AI refine box. True photoreal image→3D would need a dedicated service (Meshy/Tripo).
+
+## Stage 37 shipped - Rigless perception (mesh-part recognition) (Claude Opus, 2026-05-30)
+
+First stage of the AI duck-vision roadmap (`stage0+37-40` plan): let the AI *see*
+the parts of an **unrigged** textured mesh so a later stage can rig them.
+
+**New `apps/avatar_desktop/src/mesh_parts.rs`** — pure, TDD bottom-up (22 unit tests):
+- `classify_color([u8;3]) -> ColorBucket` (HSV thresholds: Yellow/Orange/Red/
+  White/Black/Grey/Blue/Green/Other).
+- `sample_texture(&DynamicImage, uv) -> [u8;3]` (nearest, UV-wrapped, glTF V-top).
+- `vertex_buckets(uvs, texture)` → per-vertex bucket.
+- `spatial_regions(positions, buckets, min_fraction)` → `RegionCandidate`s with
+  bbox, sorted by count, sub-1% regions dropped.
+- `label_region(...)` → semantic role for the character (Bird: orange+upper=BEAK,
+  orange+lower=FOOT, black+upper=EYE, largest yellow=BODY; else colour name).
+- `analyze_mesh_parts(positions, uvs, texture, character) -> Vec<VisualPart>`.
+
+**Plumbing:**
+- `LoadedGlb.cpu_uvs` added (`crates/renderer/src/gltf_loader.rs`), parallel to
+  `cpu_positions`.
+- `App` retains `mesh_uvs` + `mesh_texture` for the loaded body (set in
+  `install_body` and the static-body/duck branch of `load_asset_by_id`; cleared
+  in `reset_to_cube`).
+- `LiveContext.mesh_parts` + `build_system_prompt` now shows a **VISUAL MESH
+  PARTS DETECTED** section when there is no skeleton — replacing the old
+  "open it in Blender" dead-end. `build_live_context` runs `analyze_mesh_parts`
+  on rigless textured bodies.
+- Agent capture writes `latest_mesh_parts.json` (analyses `body_duck_001`
+  without disturbing the active scene). QA: `crates/qa/tests/mesh_parts.rs`.
+
+**Real duck result:** BODY (yellow, 1686 v), BEAK (orange, 513 v), EYE (black,
+106 v), eye-white (86 v). The AI now perceives the duck's anatomy.
+
+Test count: 257 unit (excl QA), 0 failed. Clippy clean.
+
+## Stage 0 + 36 (prior, this session)
+
+- **Stage 36 — Mesh Edit:** Blender-style vertex drag (`mesh.move_vertex`
+  command, `EditorMode::MeshEdit`, `editable_mesh`, overlay dots, GPU
+  re-upload). `apps/avatar_desktop/src/mesh_edit.rs`.
+- **Stage 0 — `.env` API keys:** `dotenvy` loads `OPENAI_API_KEY` /
+  `ANTHROPIC_API_KEY` at startup (CWD + exe-dir search); non-empty `.env` values
+  override system env, blank falls back. `avatar-studio/.env` (gitignored) +
+  `.env.example`. Key stays in-memory only.
+
+## Stage 35 shipped - Dynamic AI Character Recognition + Animation Playbooks (Claude Sonnet 4.6, 2026-05-27)
+
+Stage 35 extends the AI prompt so the model can recognise what *kind* of creature or object is
+loaded and immediately offer character-appropriate animations — e.g. a duck gets QUACK, WADDLE,
+and WING FLAP templates with concrete quaternion values it can copy directly into keyframes.
+
+### What's new
+
+**`ai_contract.rs` additions.**
+- `CharacterType { Humanoid, Bird, Quadruped, Fish, Vehicle, Robot, Generic }` — 7-variant enum.
+- `detect_character(all_text: &[&str]) -> CharacterType` — matches keyword patterns across ALL
+  available text: bone scene IDs, display names, loaded asset name, node labels. "duck", "beak",
+  "bill", "quack" → Bird; "spine"/"chest"/"thigh" → Humanoid; leg-front/hindleg combinations →
+  Quadruped; fin+fish/gill → Fish; wheel/chassis → Vehicle; servo/actuator → Robot.
+- `identify_body_part_roles(character, bones) -> Vec<(String, String)>` — maps each bone to a
+  semantic role (BEAK, WING_L, BODY, HEAD, etc.) using keyword matching; used to show the AI
+  which bone IDs correspond to which body parts so it can insert correct `boneId` values.
+- `animation_playbook(character) -> &'static str` — per-character playbook with concrete
+  quaternion keyframe tables the AI can copy:
+  - Bird: QUACK (beak ±30° X), WADDLE (body ±15° Z), WING FLAP (±45° Z), HEAD LOOK
+  - Humanoid: IDLE BREATH (spine 10° X), HEAD NOD, WAVE
+  - Quadruped: HEAD BOB, WALK CYCLE (alternating legs), TAIL WAG
+  - Fish: SWIM (body/tail Y oscillation)
+- `LiveContext::loaded_asset_name: String` — populated from `current_character_name` or catalog
+  display name; feeds into `detect_character` so "duck.glb" is immediately recognised.
+- `build_system_prompt` gains a **CHARACTER ANALYSIS** section:
+  1. Detected character type label
+  2. Semantic body-part map (ROLE → bone_scene_id) for the loaded rig
+  3. Full bone list with parent links
+  4. Quaternion cheat-sheet
+  5. Animation playbook for this character type
+  6. HOW TO IMPLEMENT — step-by-step: create_clip → insert_keyframe per bone/frame
+- 7 new unit tests: `duck_detected_as_bird_from_asset_name`,
+  `duck_detected_as_bird_from_beak_bone`, `body_parts_identified_for_duck_rig`,
+  `prompt_contains_quack_keyframes_for_duck`, `prompt_contains_waddle_for_duck`,
+  `prompt_contains_wing_flap_for_duck`, `prompt_shows_how_to_implement_animation`.
+
+**`app.rs` — `build_live_context()` extended.**
+- `loaded_asset_name` field populated: checks `current_character_name` → catalog display name →
+  `static_label` fallback.
+
+### End-to-end flow for the user
+1. Load duck.glb (or any rig with beak/wing bones).
+2. Open AI mode → AI Assistant.
+3. Type: *"Make the duck quack"*
+4. The AI sees CHARACTER ANALYSIS showing "bird / duck", BEAK → bone_beak, WING_L → bone_wing_l,
+   and the QUACK playbook with exact quaternions.
+5. It returns a proposal: `animation.create_clip` "Quack" + 5 × `animation.insert_keyframe` on
+   BEAK with [0,0,0,1] / [0.259,0,0,0.966] alternating at frames 0/6/12/18/24.
+6. Click Approve → clip is created and visible in Animation mode.
+
+### Test count
+194 (Stage 34) + 7 (Stage 35) = **201 passed, 0 failed**.
+
+---
+
+## Stage 34 shipped - AI GLB Animation Analysis + Generation (Claude Sonnet 4.6, 2026-05-27)
+
+Stage 34 gives the inbuilt AI the data it needs to *analyse* a loaded GLB rig and
+*propose* real keyframe animations through the existing Stage 28/32 command pipeline.
+
+### What's new
+
+**`ai_contract.rs` additions.**
+- `BoneInfo { scene_id, display_name, parent_scene_id }` — one bone the AI can reference.
+- `RigType { Humanoid, Quadruped, Generic }` + `detect_rig_type(bones)` — inferred from bone
+  scene IDs (looks for "spine"/"chest"/"thigh" → humanoid, "leg_front"/"hindleg" → quadruped).
+- `LiveContext::skeleton_bones: Vec<BoneInfo>` — all bones from the loaded skeleton.
+- `build_system_prompt` now includes two new sections when a skeleton is present:
+  - **SKELETON** — full bone list with parent links and rig-type label; "No skeleton loaded" when empty.
+  - **ANIMATION GUIDANCE** — Y-up coordinate system, quaternion cheat-sheet (identity, ±15°/30°/45°/90°
+    about X/Y/Z), rig-specific animation suggestions (idle breath, head nod, wave, walk cycle for
+    humanoids; walk/look for quadrupeds), and a note explaining how `animation.create_clip` + multiple
+    `animation.insert_keyframe` commands combine into a complete clip.
+- 7 unit tests: `prompt_includes_bone_scene_ids_when_skeleton_present`,
+  `prompt_includes_quaternion_reference_table`, `prompt_suggests_humanoid_animations`,
+  `prompt_gracefully_handles_no_skeleton`, `rig_type_detection_identifies_humanoid`,
+  `rig_type_detection_identifies_quadruped`, `rig_type_detection_falls_back_to_generic`.
+
+**`app.rs` — `build_live_context()` extension.**
+- Iterates `self.skeleton.bones`, converts each to `BoneInfo`:
+  - `scene_id` via `bone_scene_id(&bone.name)`
+  - `display_name` from `bone_metadata` override, falling back to raw bone name
+  - `parent_scene_id` resolved through `bone.parent` index
+- Empty when no skeleton is loaded (static mesh or placeholder cube).
+
+### End-to-end flow for the user
+1. Load a rigged GLB (e.g. body_phase4_rig_001).
+2. Open AI mode → AI Assistant.
+3. Type: *"Create a head nod animation"*
+4. The AI sees the full bone list + quaternion guide and returns a `command_proposal`
+   with `animation.create_clip` + two `animation.insert_keyframe` commands for `bone_head`.
+5. Click Approve → Stage 32 executes the script → clip appears in Animation mode.
+
+### Test count
+187 (Stage 33) + 7 (Stage 34) = **194 passed, 0 failed**.
+
+---
+
+## Stage 33 shipped - Structured AI Prompt + Tool Contract (Claude Sonnet 4.6, 2026-05-26)
+
+Stage 33 replaces the ad-hoc Stage 31/32 system prompt with a machine-precise
+**tool contract** that eliminates the two main sources of bad AI proposals:
+hallucinated command names and invalid payload shapes.
+
+### What's new
+
+**`apps/avatar_desktop/src/ai_contract.rs` (new).**
+- `CommandSpec { name, description, payload_example, constraints }` — static spec for one
+  command the AI may propose.
+- `COMMAND_SPECS` — static table of all AI-proposable commands, grouped into categories:
+  `EXPRESSION`, `AVATAR`, `MATERIAL`, `POSE`, `ANIMATION`, `SCENE`.
+- `priority_categories(mode)` — returns the category order most relevant to the current
+  editor mode so the prompt opens with the most useful commands.
+- `LiveContext { current_mode, expression_preset, expression_blend_weight, equipped_slots,
+  saved_poses, saved_clips, catalog_sample }` — dynamic state snapshot built cheaply from
+  the live App each call.
+- `build_system_prompt(ctx: &LiveContext) -> String` — assembles the full structured prompt:
+  - **Role section** — who the AI is and the two response modes (chat vs. proposal).
+  - **Command proposal format** — the complete fenced-JSON schema with `requiresUserApproval`,
+    `confidence`, and all rules spelled out.
+  - **Available commands** — all scriptable commands with exact payload examples and
+    inline constraint notes (e.g. `preset: "neutral" | "happy" | ...`, `weight: 0.0–1.0`).
+  - **Current avatar state** — mode, expression, all equipped slots with IDs + display names,
+    all saved pose/clip IDs with names.
+  - **Catalog sample** — up to 20 catalog asset IDs the AI can reference directly.
+- 5 unit tests:
+  - `prompt_includes_all_expression_preset_values`
+  - `prompt_includes_key_command_names`
+  - `prompt_includes_live_asset_and_pose_ids`
+  - `prompt_has_proposal_schema_block`
+  - `expression_mode_prioritises_expression_commands`
+
+**App wiring (`apps/avatar_desktop/src/app.rs`).**
+- `build_live_context() -> LiveContext` — replaces `build_avatar_ai_context()`; includes
+  equipped-slot display names (from `equipped_slots` runtime), saved poses/clips by ID,
+  and a catalog sample (up to 20 assets via `catalog.all()`).
+- `build_ai_system_prompt()` now calls `ai_contract::build_system_prompt(&self.build_live_context())`
+  instead of the Stage 31/32 ad-hoc format string.
+- Old `build_avatar_ai_context()` removed.
+
+**`apps/avatar_desktop/src/ai_chat.rs`.**
+- `build_system_prompt(avatar_context)` removed (superseded by `ai_contract::build_system_prompt`).
+- Corresponding unit test `build_system_prompt_includes_avatar_context` removed.
+
+### What the model now receives
+Before Stage 33 the system prompt told the model one command example and said "only use
+real command names." Stage 33 tells it *exactly* what those names are, *exactly* what
+every payload field is called, what values are valid, and what the current equipped
+asset/pose/clip IDs are. The contract is fully deterministic — its content changes
+only when app state changes.
+
+### Test count
+183 (Stage 32) − 1 (removed ai_chat test) + 5 (ai_contract tests) = **187 passed, 0 failed**.
+
+---
+
+## Stage 32 shipped - AI Command Proposal Layer (Codex, 2026-05-20)
+
+Stage 32 turns the in-app AI chat from a pure text assistant into a proposal
+surface that can speak the editor's real command language. Assistant replies
+can now contain a structured `command_proposal` JSON block; OpenStage parses
+it, converts it into normal Stage 28 script steps, dry-runs it through the
+existing Stage 29 validation system, and waits for explicit approval before
+executing anything.
+
+This is intentionally a bridge layer, not a second mutation path. Proposals
+reuse `CommandPayload`, `ScriptStep`, and `dry_run_batch`, so the AI is now
+standing on the same command-first foundation as the rest of the editor.
+
+### What's new
+
+**`apps/avatar_desktop/src/ai_proposal.rs` (new).**
+- `AiResponseKind { Chat, CommandProposal, ParseError }`
+- `AiCommandProposal` — proposal id, prompt, summary, commands, predicted
+  changes, warnings, errors, confidence, approval flag
+- `ParsedAiResponse`
+- `parse_ai_response(prompt, raw_text)` — accepts plain chat, fenced JSON
+  proposal blocks, or malformed proposal text
+- Converts proposal commands into real `ScriptStep`s by deserializing through
+  `CommandPayload`
+- 3 unit tests:
+  - `plain_chat_response_stays_chat`
+  - `fenced_command_proposal_parses`
+  - `invalid_proposal_becomes_parse_error`
+
+**App wiring (`apps/avatar_desktop/src/app.rs`).**
+- New state:
+  - `ai_response: Option<ParsedAiResponse>`
+  - `ai_proposal_dry_run: Option<DryRunBatchReport>`
+- `build_ai_system_prompt()` now extends the Stage 31 prompt with a Stage 32
+  command-proposal contract while keeping the existing avatar-context summary
+- `poll_ai_response()` wraps `AiChat::poll_response()`, parses the latest
+  assistant reply, and auto-runs proposal dry-run analysis
+- `refresh_ai_proposal_analysis()` reuses `CommandRouter::dry_run_batch`
+  against a generated `CommandScript`
+- `handle_ai_apply_proposal()` executes approved proposal steps through the
+  normal command path with `CommandSource::AiPrompt`
+- `handle_ai_save_proposal_as_script()` writes the current proposal to
+  `user_data/scripts/ai_proposal_<timestamp>.json`
+- `AiClearChat` and new sends clear stale proposal state
+
+**AI mode UI (`crates/ui/src/layout.rs`).**
+- Added proposal panel state and rows:
+  - summary
+  - dry-run validity
+  - approval-required flag
+  - optional confidence
+  - command list
+  - predicted changes
+  - warnings / errors
+  - parse-error display
+- New actions:
+  - `AiDryRunProposal`
+  - `AiApplyProposal`
+  - `AiSaveProposalAsScript`
+  - `AiRejectProposal`
+- Proposal controls live inside the existing AI Assistant section so the chat,
+  proposal, and approval flow stay together.
+
+**Agent-readable output.**
+- Deterministic capture now writes:
+  - `user_data/debug_screenshots/latest_ai_proposal.json`
+
+Even on a clean workspace with no AI interaction yet, the file is emitted as a
+stable stub so coding agents have a predictable inspection target.
+
+**Runtime git hygiene.**
+- `.gitignore` now ignores:
+  - `/user_data/scripts/*.json`
+
+### Verification
+
+- `cargo fmt --all` clean
+- `cargo check --workspace` clean
+- `cargo clippy --workspace --all-targets -- -D warnings` clean
+- focused tests:
+  - `cargo test -p avatar_desktop ai_proposal -- --nocapture`
+  - `cargo test -p qa --test ai_proposal -- --nocapture`
+- direct smoke:
+  - `target/debug/avatar_desktop.exe --agent-capture --deterministic`
+
+Verified outcomes:
+- parser unit tests passed (`3 passed, 0 failed`)
+- QA test passed and confirmed `latest_ai_proposal.json` exists
+- direct deterministic capture exited successfully and wrote the new JSON file
+
+### Known limitations / follow-ups
+
+- The proposal parser currently targets JSON objects and fenced JSON blocks; it
+  does not try to recover arbitrarily messy mixed-format responses.
+- Apply executes proposal steps sequentially through the normal command path.
+  There is no Stage 32 transactional rollback if a later step fails after an
+  earlier one has already applied.
+- The dry-run preview reuses current Stage 29 semantics, so state propagation
+  between steps is only as rich as `dry_run_batch` currently supports.
+
+### Next step
+
+**Stage 33: Structured AI Prompt + Tool Contract.** Stage 32 teaches the app
+how to parse and approve command proposals; Stage 33 tightens the model-side
+contract so the AI gets an explicit machine-readable description of the current
+mode, commands, assets, and guardrails.
+
+## Stage 31 shipped - Inbuilt AI Chat (Claude Sonnet 4.6, 2026-05-19)
+
+Stage 31 replaces the planned MCP/HTTP server with an inbuilt AI chat panel that
+calls the Anthropic or OpenAI API directly from inside the running app. No external
+server, no MCP protocol — the AI lives in the process.
+
+### What's new
+
+**`apps/avatar_desktop/src/ai_chat.rs` (new).**
+- `AiProvider { Anthropic, OpenAi }` — two providers with `label()`, `default_model()`,
+  and `api_url()` helpers.
+- `AiMessage { role: MessageRole, content: String }`.
+- `AiChat` — owns the message history, input string, loading state, error, and a
+  pending `Arc<Mutex<Option<Result<String,String>>>>` for the background response.
+- `AiChat::poll_response()` — called each frame; integrates the response when the
+  background thread delivers it, returning `true` if a repaint is needed.
+- `build_system_prompt(avatar_context)` — embeds the live avatar state in the system prompt.
+- `build_anthropic_body` / `build_openai_body` — JSON request builders.
+- `send_request(…, ctx)` — spawns a background thread, calls the API via `ureq`,
+  stores the result, calls `ctx.request_repaint()`.
+- 5 unit tests: `build_system_prompt_includes_avatar_context`,
+  `anthropic_request_body_is_valid_json`, `openai_request_body_is_valid_json`,
+  `ai_chat_poll_integrates_ok_response`, `ai_chat_poll_integrates_error_response`.
+
+**Config (`engine_core`)** — `EditorConfig::ai_provider` ("anthropic" | "openai") and
+`ai_model` (empty = provider default), both `#[serde(default)]`.
+
+**App wiring (`apps/avatar_desktop/src/app.rs`).**
+- Fields: `ai_chat: AiChat`, `ai_provider: AiProvider`, `ai_api_key: String` (session-only, not saved).
+- `build_avatar_ai_context()` — builds a plain-text summary of mode, expression, slots, poses, clips.
+- `handle_ai_send(text)` — adds user message, builds system prompt, launches background request.
+- `poll_response()` integrated on every `RedrawRequested` event.
+- `SidePanelAction` dispatch: `AiSendMessage`, `AiClearChat`, `AiSetProvider`, `AiSetModel`, `AiSetApiKey`.
+- `panel_status` populated with: `ai_messages`, `ai_loading`, `ai_last_error`, `ai_provider_label`, `ai_model`.
+
+**UI (`crates/ui/`).**
+- `LeftSection::AiChat` added; AI mode sections now start with `AiChat`.
+- `draw_ai_chat_section` in layout.rs:
+  - Collapsible settings: provider selector, API key (password field, not persisted),
+    model override.
+  - Scrollable message history showing user (accent colour) and assistant (text colour) turns.
+  - Multi-line text input + Send button (also triggered by Ctrl+Enter).
+  - Clear button, error display, loading label.
+
+**Dep** — `ureq = "2"` added to `apps/avatar_desktop/Cargo.toml` for HTTPS.
+
+### Test count
+
+175 (Stage 30) + 5 (ai_chat unit tests) = **180 passed** target.
+
+---
+
+## Stage 30 shipped - Project File Format (Claude Sonnet 4.6, 2026-05-19)
+
+Stage 30 adds `.openstage.json` — a full project document that captures and
+round-trips the complete editor session: avatar equipment, expressions, poses,
+clips, skeleton metadata, object overrides, and export settings.
+
+### What's new
+
+**`apps/avatar_desktop/src/project.rs` (new).**
+- `ProjectFileV1` — the root project document (schema version 1).
+  Forward-compatible via `#[serde(flatten)]` on a `HashMap` that preserves unknown fields.
+- Sub-types: `ProjectAvatarState`, `ProjectEquippedSlot`, `ProjectSkeletonState`,
+  `ProjectBoneMetadata`, `ProjectAttachmentPoint`, `ProjectPose`, `ProjectClip`,
+  `ProjectClipTrack`, `ProjectKeyframe`, `ProjectObjectOverride`, `ProjectExportSettings`.
+- `ProjectValidationReport` with `valid`, `warnings`, `errors`, `missing_asset_ids`.
+- `validate_project(project, known_asset_ids) -> ProjectValidationReport` — missing
+  asset references produce warnings (partial load allowed); empty IDs are errors.
+- 5 unit tests: `project_file_round_trips_json`, `missing_asset_references_surfaces_warnings`,
+  `schema_forward_compatible_load_ignores_unknown_fields`, `validation_catches_invalid_object_id`,
+  `empty_project_is_valid`.
+
+**6 new project commands (Stage 30) — `crates/commands/`.**
+- `project.new`, `project.open`, `project.save`, `project.save_as`, `project.close`,
+  `project.validate` — with payloads `ProjectNewPayload`, `ProjectOpenPayload`, etc.
+- All 6 are excluded from `is_scriptable` (session-level, not per-avatar-state).
+- All 12 validate/execute trait methods have default no-op implementations in
+  `CommandRuntime`, so `MemoryRuntime` in tests requires zero changes.
+- Project commands never record undo history (no snapshot); `project.new/open/close`
+  also reset the undo stack.
+- 2 router tests: `project_save_does_not_record_undo`, `project_validate_is_valid_for_non_empty_path`.
+
+**`App::build_project_file(&self) -> ProjectFileV1`** — serializes full app state
+(equipped slots, expression, blend weight, active pose/clip, bone metadata, attachment
+points, object overrides, poses, clips, export settings) into a project document.
+
+**`App::project_json(&self)` — compact summary written to `latest_project.json` in
+agent capture.
+
+**`App` implements project command overrides** — `project_save`, `project_save_as`,
+`project_open`, `project_new`, `project_close`, `project_validate` with real file I/O
+and validation. Missing assets produce warning toasts, not hard failures.
+
+**Config (`engine_core`)** — `EditorConfig::recent_projects: Vec<PathBuf>` (max 10,
+`#[serde(default)]` for backward compat).
+
+**UI — `LeftSection::ProjectPanel`** in AI mode left panel.
+- Current project filename display.
+- New / Open / Save / Save As buttons.
+- Recent projects scroll list.
+
+**CLI** — `--project <path>` (open on startup), `--project-validate <path>` (validate
+and exit without showing a window).
+
+**QA** — `crates/qa/tests/project_round_trip.rs`:
+`agent_capture_writes_latest_project_json` verifies the file exists and has expected
+fields (`projectVersion`, `avatar`, `editorMode`, `assetReferences`, `poseCount`,
+`clipCount`).
+
+### Test count
+
+191 (Stage 29) + 5 (project.rs unit) + 2 (router) = **198 passed** target.
+(QA test runs avatar_desktop binary; counted separately.)
+
+---
+
+## Stage 29 shipped - Dry-Run Validation System (Claude Sonnet 4.6, 2026-05-18)
+
+Stage 29 turns the boolean valid/invalid check from Stage 18 into a first-class
+preview surface. Every command now returns `PredictedChange` entries (before/after
+pairs) alongside severity-aware diagnostics. Preview is fully non-mutating.
+
+### What's new
+
+**`commands::dry_run` module (`crates/commands/src/dry_run.rs`, new).**
+- `PredictedChange { target, before?, after?, note? }` — one predicted state transition.
+- `DryRunReport { command_name, valid, diagnostics, predicted_changes }` — single-command result.
+  - `max_severity()` → highest `ValidationSeverity` across diagnostics.
+  - `has_fatal()`, `has_errors()` helpers.
+- `DryRunBatchReport { reports, valid, error_count, fatal_count, first_fatal_index, total_steps }` — batch result from `dry_run_batch`.
+
+5 unit tests in `dry_run.rs`: `dry_run_report_valid_from_clean_validation`,
+`dry_run_report_invalid_from_error_validation`, `severity_levels_order_correctly`,
+`predicted_change_builder`, `batch_report_aggregates_validity`.
+
+**`CommandRuntime` trait extensions (`crates/commands/src/context.rs`).**
+- `preview_command_payload(&self, payload) -> Vec<PredictedChange>` — default returns `[]`; override per runtime.
+- `build_dry_run_report(&self, payload) -> DryRunReport` — validates + calls `preview_command_payload`.
+- `dispatch_validate(&self, payload) -> ValidationResult` — exhaustive internal dispatch to all `validate_*` methods.
+
+**`CommandRouter` API changes (`crates/commands/src/router.rs`).**
+- `dry_run(runtime, command) -> DryRunReport` — replaces the old `Result<CommandResult>` signature.
+- `dry_run_batch(runtime, script) -> DryRunBatchReport` — new; validates all steps, respects `stop_on_error` on fatal-only.
+- `dry_run_script` — updated to call `dry_run_batch` internally; predicted-change text appears in `ScriptStepResult::dry_run_note`.
+
+4 router tests in Stage 29 block: `dry_run_never_mutates_runtime_or_history`,
+`dry_run_invalid_command_returns_diagnostics`,
+`dry_run_batch_reports_correct_failing_step_index`,
+`dry_run_batch_stops_on_fatal_when_stop_on_error`.
+
+**`App::preview_command_payload` (`apps/avatar_desktop/src/app.rs`).**
+Rich predictions for key families reading current live state:
+- `expression.apply_preset` → before: current preset, after: new preset
+- `expression.set_blend_weight` → before/after weight
+- `transform.set_translation/scale` → reads `object_overrides`
+- `transform.reset` → "overridden → identity"
+- `scene.set_visible/locked` → flag value
+- `pose.apply/reset` → active pose id
+- `animation.create_clip/delete_clip` → clip metadata
+- `avatar.equip_asset` → before: current slot asset, after: new asset
+
+**Agent-readable output.**
+Deterministic capture writes `user_data/debug_screenshots/latest_dry_run.json`
+— a single-command probe against `expression.apply_preset` (always valid in
+clean state) containing `command_name`, `valid`, `predicted_changes`.
+
+### File map
+
+```
++ crates/commands/src/dry_run.rs    PredictedChange, DryRunReport,
+                                     DryRunBatchReport + 5 tests
+M crates/commands/src/context.rs    preview_command_payload, build_dry_run_report,
+                                     dispatch_validate on CommandRuntime
+M crates/commands/src/router.rs     dry_run → DryRunReport; dry_run_batch;
+                                     dry_run_script updated; 4 new tests
+M crates/commands/src/lib.rs        pub mod dry_run + re-exports
+M apps/avatar_desktop/src/app.rs    preview_command_payload impl for 10 command families;
+                                     dry_run_json(); latest_dry_run.json agent capture
++ crates/qa/tests/dry_run_validation.rs  latest_dry_run.json integration test
+M docs/handover_progress.md         this entry
+```
+
+### Verification
+
+- `cargo fmt --all -- --check` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test --workspace` → **191 passed, 0 failed** (was 177).
+
+### Known limitations / follow-ups
+
+- `dispatch_validate` duplicates the router's own `validate` match; they could
+  be unified once the trait is stable.
+- `dry_run_batch` halts only on `Fatal` diagnostics; `Error` severity continues
+  even with `stop_on_error = true`. The spec is intentional: plain errors don't
+  abort a batch, only fatal ones do.
+- `preview_command_payload` for transform families reads `object_overrides`
+  (logical overrides), not the GPU-side world transform.
+
+### Next step
+
+**Stage 30: Project File Format.** A single `.openstage.json` document round-trips
+the full scene, avatar, poses, clips, and export settings.
+
+## Stage 28 shipped - Command Scripting and Replay (Claude Sonnet 4.6, 2026-05-18)
+
+Stage 28 lets humans and bots save, dry-run, replay, and export structured
+command sequences through the existing Stage 18 command backbone. Scripts are
+dedicated JSON documents (not raw history dumps). Execution routes every step
+through `CommandRouter` — validation, undo, and error-handling work identically
+to UI mutations.
+
+### What's new
+
+**`commands::script` module (`crates/commands/src/script.rs`, new).**
+- `CommandScript { script_version, name, description, stop_on_error, commands }` — serializable script document.
+- `ScriptStep { name, payload, comment? }` — one step; envelope ids/timestamps generated at execution time with `source = Script`.
+- `ScriptRunReport { script_name, dry_run, total_steps, executed_steps, failed_steps, halted_early, steps }` — full run outcome; `.success()` helper.
+- `ScriptStepResult { step_index, command_name, success, error?, dry_run_note? }` — per-step outcome.
+- `HistoryExportOptions { name, description }` — options for history export.
+- `is_scriptable(name)` — excludes `history.*`, `legacy.undoable`, `editor.set_mode`, `animation.set_active_clip`, `selection.*`.
+- `is_scriptable_source(source)` — includes Ui/AiPrompt/Script/Mcp; excludes Test/Replay.
+- `validate_step(step)` — checks name/payload name consistency.
+
+5 unit tests in `script.rs`:
+`script_json_round_trips`, `is_scriptable_excludes_non_scriptable_commands`,
+`validate_step_catches_name_payload_mismatch`, `history_export_options_defaults`,
+`script_run_report_success_flag`.
+
+**`CommandRouter` script APIs.**
+- `execute_script(runtime, script) -> ScriptRunReport` — executes all steps; records each in undo history; halts early if `stop_on_error`.
+- `dry_run_script(runtime, script) -> ScriptRunReport` — validates without mutating state or recording history.
+- `export_history_as_script(opts) -> CommandScript` — filters the done-history by `is_scriptable` + `is_scriptable_source`; returns a ready-to-replay script.
+
+4 unit tests in `router.rs`:
+`execute_script_applies_all_steps`, `stop_on_error_halts_at_first_failure`,
+`export_history_excludes_non_scriptable_commands`, `dry_run_script_does_not_mutate_state`.
+
+**CLI script flags (`apps/avatar_desktop/src/main.rs` + `StartupOptions`).**
+- `--script <path>` — load and execute a script on startup.
+- `--script-dry-run` — dry-run instead of executing when used with `--script`.
+- `--script-report <path>` — write the `ScriptRunReport` JSON to this path and exit.
+
+**AI mode UI (`crates/ui/src/`).**
+`LeftSection::ScriptPanel` added to `AI_SECTIONS`. `EditorMode::Ai` is now `implemented()`. Script panel UI: path input + Load button; loaded-script label (name + step count); Dry-Run + Execute buttons; Export History button; per-step result scroll list (✓/⚠ icon, command name, error/dry-run note). `ScriptRunStepRow { step_index, command_name, success, note }` display type.
+
+New `SidePanelAction` variants: `LoadScript(String)`, `DryRunScript`, `ExecuteScript`, `ExportHistoryAsScript`.
+New `SidePanelStatus` fields: `script_name`, `script_step_count`, `script_run_results`, `script_last_dry_run`, `script_run_summary`.
+
+**Desktop runtime (`apps/avatar_desktop/src/app.rs`).**
+Fields: `loaded_script`, `last_script_report`, `startup_script_*`.
+Helpers: `handle_load_script`, `handle_dry_run_script`, `handle_execute_script`, `handle_export_history_as_script`.
+`script_run_json()` → serializes the last report (or an empty-run stub).
+`latest_script_run.json` written in every agent capture.
+`export_history_as_script` writes to `user_data/debug_screenshots/exported_script.json`.
+
+### File map
+
+```
++ crates/commands/src/script.rs    CommandScript, ScriptStep, ScriptRunReport,
+                                    HistoryExportOptions, is_scriptable,
+                                    validate_step, step_to_envelope + 5 tests
+M crates/commands/src/router.rs    execute_script, dry_run_script,
+                                    export_history_as_script + 4 tests
+M crates/commands/src/lib.rs       pub mod script + re-exports
+M crates/ui/src/modes.rs           LeftSection::ScriptPanel, AI_SECTIONS,
+                                    Ai → implemented()
+M crates/ui/src/layout.rs          ScriptRunStepRow; SidePanelAction variants;
+                                    SidePanelStatus fields; draw_script_panel_section
+M crates/ui/src/lib.rs             re-export ScriptRunStepRow
+M apps/avatar_desktop/src/main.rs  --script, --script-dry-run, --script-report flags
+M apps/avatar_desktop/src/app.rs   StartupOptions script fields; script state fields;
+                                    handle_* helpers; script_run_json(); populate;
+                                    startup script dispatch; agent capture write
++ crates/qa/tests/script_replay.rs latest_script_run.json integration test
+M docs/handover_progress.md        this entry
+```
+
+### Verification
+
+- `cargo fmt --all -- --check` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test --workspace` → **177 passed, 0 failed** (was 166).
+
+### Known limitations / follow-ups
+
+- `dry_run_script` validates each step independently against the current state;
+  it does not simulate state changes from prior steps. Full predictive dry-run
+  with simulated state propagation is Stage 29.
+- `replay_script` is an alias for `execute_script`; no separate "replay from
+  snapshot" path yet.
+- Script editing UI (step-level CRUD) deferred to Stage 31 HTTP server.
+
+### Next step
+
+**Stage 29: Dry-Run Validation System.** Extend `DryRunReport` to carry
+`PredictedChange` entries so each command reports what it would change before
+execution, with severity levels (info/warning/error/fatal).
+
+## Stage 27 shipped - AI-Friendly Asset Metadata (Claude Sonnet 4.6, 2026-05-18)
+
+Stage 27 makes the asset catalog queryable by agents and scripts using structured
+semantic metadata, while staying backward-compatible with every existing v1 JSON
+sidecar. The search engine is deterministic, local-only, and requires no network
+calls or ML models.
+
+### What's new
+
+**`AssetMeta` schema v2 (`crates/assets/src/metadata.rs`).**
+New optional fields, all `#[serde(default)]` so v1 sidecars deserialise cleanly:
+`semantic_tags`, `prompt_synonyms`, `style_tags`, `compatible_slots`,
+`conflicts_with`, `attachment_rules` (`Vec<AttachmentRule>`),
+`color_slots` (`Vec<ColorSlotMeta>`), `generation_hints`,
+`visual` (`Option<AssetVisualMeta>`).
+
+`AssetVisualMeta` is a flat struct with shared + category-specific optional fields
+(hair: `length`/`volume`/`bangs`/`covers_forehead`; clothing:
+`fit`/`sleeve_length`/`hem_length`/`neckline`/`layer`; accessories:
+`mount_type`/`occupies_head_region`/`occupies_face_region`).
+
+`validate_visual_for_category(category, visual)` rejects category-specific fields
+set on the wrong asset type (e.g. `sleeve_length` on a Hat).
+`impl Default for AssetMeta` — all struct literal usages updated to use
+`..AssetMeta::default()`.
+
+2 unit tests: `v1_sidecar_loads_into_v2_with_defaults`,
+`invalid_visual_category_rejected`.
+
+**Asset search (`crates/assets/src/search.rs`, new).**
+`AssetQuery { prompt, tags, category, compatible_body_type, compatible_skeleton, include_incompatible }`.
+`search_assets(assets, query)` — filter + rank; sort by score desc, display_name
+asc for ties.
+
+Scoring (deterministic, integer):
+- Exact id match: +1000
+- Tag/semantic token overlap: +100 per token
+- Synonym token overlap: +100 per token
+- Display-name word overlap: +10 per token
+- Category match: +50
+- Compatibility match: +20
+- Incompatibility: −200
+- Style tag match: +10 per tag
+
+`rank_for_prompt`, `search_compatible`, `search_by_tags` are convenience wrappers.
+`SearchRankingBreakdown::top_reason()` returns a one-line human-readable explanation.
+
+4 unit tests: `ranking_is_deterministic`, `compatibility_filtering_excludes_wrong_body_type`,
+`exact_id_match_scores_highest`, `empty_query_returns_all_ranked_by_display_name`.
+
+**SQLite schema migration (`crates/assets/src/database.rs`).**
+Ten new columns added via `ALTER TABLE … ADD COLUMN` on each `Catalog::open()` call;
+errors silently swallowed so existing DBs upgrade without rebuilding.
+`SELECT *` replaces explicit column lists — new columns are returned automatically.
+`UPSERT_SQL` extended to write all v2 columns. `row_to_meta` reads them with safe
+fallback defaults.
+
+**`asset_builder import` upgrade (`apps/asset_builder/src/import.rs`).**
+Validates `visual` against category when present; stamps `meta.version = 2` on all
+written assets; legacy struct literals use `..AssetMeta::default()`.
+
+**Asset search UI (`crates/ui/src/`).**
+`AssetSearchDisplayRow { id, display_name, score, top_reason }`.
+New `LeftSection::AssetSearch` added to `ASSET_SECTIONS` (first section in Asset mode).
+New `SidePanelAction` variants: `SetAssetSearchQuery(String)`,
+`SetAssetSearchCompatibleOnly(bool)`.
+New `SidePanelStatus` fields: `asset_search_query`, `asset_search_compatible_only`,
+`asset_search_results`.
+`draw_asset_search_section`: text input + compatible-only checkbox + scroll list with
+load-on-click + inline `top_reason` label.
+
+**Desktop runtime (`apps/avatar_desktop/src/app.rs`).**
+`App` gains `asset_search_query: String` + `asset_search_compatible_only: bool`.
+`run_asset_search()` calls `assets::search_assets` against `catalog.all()`.
+`asset_search_json()` serialises `{ query, compatible_only, results[0..20] }`.
+`refresh_equipped_rows` populates `panel_status.asset_search_results` when query
+or compatible-only is active.
+
+**Agent-readable output.**
+Deterministic capture writes `user_data/debug_screenshots/latest_asset_search.json`
+with shape `{ "query": "", "compatible_only": false, "results": [...] }`.
+
+### File map
+
+```
+M crates/assets/src/metadata.rs    AttachmentRule, ColorSlotMeta, AssetVisualMeta,
+                                    v2 fields + Default impl + validate_visual_for_category
+                                    + 2 tests
++ crates/assets/src/search.rs      AssetQuery, AssetSearchResult,
+                                    SearchRankingBreakdown, search_assets,
+                                    rank_for_prompt, search_by_tags, search_compatible
+                                    + 4 tests
+M crates/assets/src/database.rs    migrate_v2, extended UPSERT_SQL, SELECT *,
+                                    get_json_vec helper, row_to_meta v2 columns
+M crates/assets/src/lib.rs         pub mod search + re-exports
+M apps/asset_builder/src/import.rs validate_visual_for_category, version=2, Default
+M apps/asset_builder/src/fixtures/pack.rs  ..AssetMeta::default()
+M crates/ui/src/modes.rs           LeftSection::AssetSearch, ASSET_SECTIONS updated
+M crates/ui/src/layout.rs          AssetSearchDisplayRow; SidePanelAction variants;
+                                    SidePanelStatus fields; draw_asset_search_section
+M crates/ui/src/lib.rs             re-export AssetSearchDisplayRow
+M apps/avatar_desktop/src/app.rs   search fields, dispatch arms, run_asset_search(),
+                                    asset_search_json(), populate, agent capture
++ crates/qa/tests/asset_search.rs  latest_asset_search.json integration test
+M docs/handover_progress.md        this entry
+```
+
+### Verification
+
+- `cargo fmt --all -- --check` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test --workspace` → **166 passed, 0 failed** (was 160).
+
+### Known limitations / follow-ups
+
+- Search runs `catalog.all()` on every frame when a query is active; for large
+  catalogs (100+ assets) consider caching the full list and debouncing.
+- `conflicts_with` cross-asset penalty is not yet wired — deferred to Stage 29
+  dry-run validation where the full scene state is available.
+- No full-text index; token overlap is O(n × m) but acceptable for sub-100 catalogs.
+
+### Next step
+
+**Stage 28: Command Scripting and Replay.** Agents can save, dry-run, and replay
+structured command sequences using the existing Stage 18 command backbone.
+
+## Stage 26 shipped - Expression Mode (Claude Sonnet 4.6, 2026-05-18)
+
+Stage 26 promotes Expression from an embedded widget in Character/Customize
+modes to a full-screen editing mode backed by two undoable commands. Users can
+preview and apply all 5 expression presets from the Expression Gallery and
+fine-tune the face blend strength with a 0.0–1.0 slider. All mutations route
+through the Stage 18 command backbone with full undo/redo. No morph-target
+mesh deformation — the existing procedural face quad is the rendering surface.
+
+### What's new
+
+**Face blending (`apps/avatar_desktop/src/face_textures.rs`).**
+Added `blend_face_images(base, target, weight)` — per-pixel alpha-lerp between
+Neutral and the active expression texture. At weight=0.0 → Neutral; weight=1.0
+→ active preset. Two unit tests cover the identity edges.
+
+**Two new undoable commands (`crates/commands/`):**
+- `expression.apply_preset { preset }` — set active expression; valid presets:
+  neutral, happy, sad, surprised, angry
+- `expression.set_blend_weight { weight }` — 0.0–1.0 float; validated for
+  finite range
+
+Two router tests cover apply-preset and set-blend-weight undo round-trips.
+
+**Expression Gallery UI (`crates/ui/src/expression_gallery.rs`, new).**
+`ExpressionPresetRow` + `build_expression_gallery()` — order-preserving, active
+flag driven by the current preset. Two unit tests.
+
+**Inspector BlendshapeSet detail (`crates/ui/src/inspector.rs`).**
+Added `InspectorBlendshapeSet { id, current_preset, blend_weight }` and
+`InspectorDetail::BlendshapeSet(...)`. `build_detail` maps
+`SceneObjectKind::BlendshapeSet` to the new variant (reading `expression` and
+`blend_weight` from object metadata). Read-only display in the inspector panel.
+
+**Expression mode is now live (`crates/ui/src/modes.rs`).**
+Added `LeftSection::ExpressionGallery`,
+`EXPRESSION_MODE_SECTIONS = [ExpressionGallery, Model, Diagnostics]`.
+`EditorMode::Expression` is now `implemented()` and removed from
+`coming_soon_stage`.
+
+**Left-panel sections (`crates/ui/src/layout.rs`).**
+New `SidePanelAction` variants: `ApplyExpressionPreset(String)`,
+`SetBlendWeight(f32)`. New `SidePanelStatus` fields: `expression_gallery`,
+`expression_blend_weight`. `draw_expression_gallery_section` renders 5
+selectable-label preset buttons and a Slider for blend weight.
+
+**Desktop runtime (`apps/avatar_desktop/src/app.rs`).**
+- `App` gains `expression_blend_weight: f32` (default 1.0).
+- `AppSnapshot::Avatar` gains `expression_blend_weight` for undo.
+- `reblend_face_texture()` alpha-lerps Neutral + active preset on CPU and
+  uploads the result. `apply_face_texture_image()` is the GPU upload helper.
+- `SetExpression` side-panel action migrated from `run_legacy_undoable` to
+  dispatch `CommandPayload::ExpressionApplyPreset`.
+- New dispatch arms for `ApplyExpressionPreset` and `SetBlendWeight`.
+- `expression_json()` serializes `{ current_preset, blend_weight }`.
+- BlendshapeSet scene object gains `blend_weight` metadata for Inspector.
+
+**Agent-readable output.**
+Deterministic capture now writes
+`user_data/debug_screenshots/latest_expression.json` with shape
+`{ "current_preset": "neutral", "blend_weight": 1.0 }` on a clean workspace.
+
+### File map
+
+```
+M apps/avatar_desktop/src/face_textures.rs   blend_face_images + 2 tests
+M apps/avatar_desktop/src/app.rs             expression_blend_weight field;
+                                              AppSnapshot::Avatar extension;
+                                              reblend_face_texture(),
+                                              apply_face_texture_image();
+                                              CommandRuntime impl (2 cmds);
+                                              SetExpression migration;
+                                              ApplyExpressionPreset + SetBlendWeight dispatch;
+                                              populate expression_gallery + blend_weight;
+                                              expression_json(); agent capture write
+M crates/commands/src/command.rs             ExpressionApplyPresetPayload,
+                                              ExpressionSetBlendWeightPayload,
+                                              2 CommandName variants
+M crates/commands/src/context.rs             4 trait methods
+M crates/commands/src/router.rs              2 validate arms, 2 execute arms,
+                                             MemoryRuntime expression state + 2 tests
+M crates/commands/src/lib.rs               re-export 2 new payload types
++ crates/ui/src/expression_gallery.rs       ExpressionPresetRow, build_expression_gallery
+                                             + 2 tests
+M crates/ui/src/lib.rs                     pub mod expression_gallery + re-exports
+M crates/ui/src/inspector.rs               InspectorBlendshapeSet, InspectorDetail variant,
+                                             build mapping, draw helper
+M crates/ui/src/layout.rs                  SidePanelAction: ApplyExpressionPreset, SetBlendWeight;
+                                             SidePanelStatus: expression_gallery, blend_weight;
+                                             ExpressionGallery section rendering
+M crates/ui/src/modes.rs                  LeftSection::ExpressionGallery;
+                                             EXPRESSION_MODE_SECTIONS; Expression → implemented()
++ crates/qa/tests/expression_mode.rs       latest_expression.json integration test
+M docs/handover_progress.md               this entry
+```
+
+### Verification
+
+- `cargo fmt --all -- --check` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test --workspace` → **160 passed, 0 failed** (was 153).
+
+### Known limitations / follow-ups
+
+- GLB morph-target (blendshape vertex deformation) deferred to Stage 28+.
+- Blendshape tracks in the animation timeline deferred to Stage 27.
+- Custom expression presets beyond the existing 5 variants not supported.
+- Expression weight keyframing deferred.
+- CPU blend runs on every preset/weight change; for a 128×128 face quad
+  this is sub-millisecond and well within budget.
+
+### Next step
+
+**Stage 27: Animation × Expression.** Blendshape weight tracks in the clip
+timeline; `expression.set_blend_weight` keyfamed over time. Requires
+`AnimationClip` to carry float-channel tracks in addition to bone tracks.
+
+## Stage 25 shipped - Animation Authoring (Claude Sonnet 4.6, 2026-05-18)
+
+Stage 25 makes the Animation editor mode a first-class authoring surface.
+Users can now create named animation clips, pose the avatar at specific frames
+using the existing Stage 21/24 bone controls, bake keyframes, scrub the
+timeline, and play back the result. All mutations route through the Stage 18
+command backbone with full undo/redo.
+
+### What's new
+
+**Authored-clip data model (`apps/avatar_desktop/src/clip_io.rs`, new).**
+`SavedClip` / `ClipTrack` / `ClipKeyframe` are JSON-serializable structs that
+capture name, FPS, duration in frames, looping flag, and a per-bone list of
+keyframes. Clips live at `user_data/clips/<id>.json`. `to_animation_clip`
+converts a `SavedClip` → runtime `AnimationClip` using a bone-index map
+built from the loaded `Skeleton`. One round-trip unit test.
+
+**AnimationPlayer enhanced (`crates/animation/src/player.rs`).**
+Gained `fps: u32` field (default 30), `current_frame() -> u32`, and
+`seek_to_frame(frame, clip)`. FPS is set from the active authored clip when
+applied; `current_frame` drives the timeline frame DragValue.
+
+**Five new commands (`crates/commands/`):**
+- `animation.create_clip { name, fps, duration_frames, looping }` — undoable
+- `animation.delete_clip { clip_id }` — undoable
+- `animation.set_active_clip { clip_id }` — non-undoable (like `editor.set_mode`)
+- `animation.insert_keyframe { clip_id, bone_id, frame, translation?, rotation?, scale? }` — undoable
+- `animation.delete_keyframe { clip_id, bone_id, frame }` — undoable
+
+Four router tests cover create/delete/insert/delete undo round-trips.
+
+**Clip Gallery UI (`crates/ui/src/clip_gallery.rs`, new).**
+`ClipGalleryRow` + `build_clip_gallery()` — mirrors the Stage 24 pose gallery
+pattern. Two unit tests.
+
+**Timeline Widget (`crates/ui/src/timeline_widget.rs`, new).**
+`TimelineInput` / `TimelineTrack` / `build_timeline()` — builds sorted track
+rows filtered to bones that have at least one keyframe. One unit test.
+
+**Animation mode is now live (`crates/ui/src/modes.rs`).**
+Added `LeftSection::ClipGallery` and `LeftSection::ClipTimeline`.
+`ANIMATION_SECTIONS = [ClipGallery, ClipTimeline, Animation, Model, Diagnostics]`.
+`EditorMode::Animation` is now `implemented()`.
+
+**Left-panel sections (`crates/ui/src/layout.rs`).**
+New `SidePanelAction` variants: `CreateClip`, `DeleteClip`, `ApplyClip`,
+`InsertKeyframe`, `DeleteKeyframe`, `SeekToFrame`. New `SidePanelStatus`
+fields: `clip_gallery`, `active_clip_id`, `timeline_tracks`, `current_frame`,
+`animation_fps`. `draw_clip_gallery_section` renders a new-clip form (name /
+fps / frames / loop toggle / Create button) and a scroll list of clips with
+apply-on-click and trash delete. `draw_clip_timeline_section` renders a frame
+`DragValue` scrubber and a per-bone track list; each keyframe chip is
+clickable (seek) and has a right-click "Delete" context menu; "+" inserts a
+keyframe at the current frame.
+
+**Desktop runtime (`apps/avatar_desktop/src/app.rs`).**
+- `App` gains `saved_clips`, `active_clip_id`, `authored_playback_clip`.
+- `authored_playback_clip` is the converted `AnimationClip` of the active clip;
+  recomputed on any mutation. The per-frame tick and all three sampling sites
+  prefer it over GLB clips via `active_animation_clips()`.
+- `AppSnapshot::Avatar` gains `saved_clips` + `active_clip_id` for undo.
+- Startup loads clips from `user_data/clips/`.
+- Five `CommandRuntime` impl methods with full validation (fps range, frame
+  range, existence checks).
+- `dispatch_insert_keyframe` bakes current `object_overrides` for the bone.
+
+**Agent-readable output.**
+Deterministic capture now writes `user_data/debug_screenshots/latest_animations.json`
+with shape `{ "saved_clips": [], "active_clip_id": null }` on a clean workspace.
+
+### File map
+
+```
++ apps/avatar_desktop/src/clip_io.rs        SavedClip, ClipTrack, ClipKeyframe,
+                                             to_animation_clip, I/O helpers + 1 test
+M apps/avatar_desktop/src/app.rs            runtime fields, startup, snapshot,
+                                             active_animation_clips(), recompute_authored_playback_clip(),
+                                             CommandRuntime impl (5 commands),
+                                             dispatch arms, populate, agent capture
+M apps/avatar_desktop/src/main.rs           mod clip_io
+M crates/animation/src/player.rs            fps field, current_frame(), seek_to_frame()
+M crates/commands/src/command.rs            5 payload structs + CommandName variants
+M crates/commands/src/context.rs            10 trait methods
+M crates/commands/src/router.rs             5 validate arms, 5 execute arms,
+                                             MemoryClip/MemoryState + 4 tests
+M crates/commands/src/lib.rs               re-export 5 new payload types
++ crates/ui/src/clip_gallery.rs             ClipGalleryRow, build_clip_gallery + 2 tests
++ crates/ui/src/timeline_widget.rs          TimelineTrack, TimelineInput,
+                                             build_timeline + 1 test
+M crates/ui/src/lib.rs                     pub mod clip_gallery, timeline_widget + re-exports
+M crates/ui/src/layout.rs                  new action/status fields + section rendering
+M crates/ui/src/modes.rs                  ClipGallery/ClipTimeline sections,
+                                             ANIMATION_SECTIONS, Animation → implemented()
+M .gitignore                               + /user_data/clips/*.json
++ user_data/clips/.gitkeep
++ crates/qa/tests/animation_authoring.rs   latest_animations.json integration test
+M docs/handover_progress.md               this entry
+```
+
+### Verification
+
+- `cargo fmt --all -- --check` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test --workspace` → **153 passed, 0 failed**.
+
+### Known limitations / follow-ups
+
+- Graphical timeline canvas with draggable keyframe dots deferred to Stage 26.
+- `animation.move_keyframe` (reposition keyframe) not yet implemented.
+- `animation.set_interpolation` per keyframe not yet available (Linear only).
+- Blendshape / material tracks deferred to Stage 26.
+- Export authored clips back to glTF/GLB deferred to Stage 27.
+- The `authored_playback_clip` is recomputed on every mutation; for clips with
+  many keyframes this is fast enough but could be cached more aggressively.
+
+### Next step
+
+**Stage 26: Expression Mode.** The `EditorMode::Expression` and
+`SceneObjectKind::BlendshapeSet` are already defined as stubs. Stage 26
+fills in face blend-shape authoring on top of the now-live animation
+infrastructure.
+
+## Stage 24 shipped - Pose Authoring (Claude Sonnet 4.6, 2026-05-18)
+
+Stage 24 makes the Pose editor mode real. Users can now author static avatar
+poses by tweaking bone transforms in the inspector, save those poses by name to
+disk, apply or delete them from a gallery, and undo/redo any apply or reset
+action through the existing Stage 18 command backbone.
+
+### What's new
+
+**Pose storage (`apps/avatar_desktop/src/pose_io.rs`, new).**
+`SavedPose` and `BoneOverrideEntry` are JSON-serializable structs that capture
+a name, timestamp, and a map of bone-id → per-axis overrides. Poses are stored
+as `user_data/poses/<id>.json`, mirroring the character save pattern.
+`load_poses`, `save_pose`, and `delete_pose` helpers manage I/O. One unit test
+covers round-trip serialization.
+
+**New commands (`crates/commands/`).**
+- `pose.apply { poseId }` — undoable; replaces bone overrides from saved pose.
+- `pose.reset {}` — undoable; clears all bone overrides, returning to bind pose.
+
+Both follow the Stage 18 snapshot-backed undo pattern. Two router tests cover
+undo/redo for each. Validation rejects unknown pose IDs.
+
+**Pose Gallery UI (`crates/ui/src/pose_gallery.rs`, new).**
+`PoseGalleryRow` and `build_pose_gallery(poses, active_id)` build a name-sorted
+list of rows with an `active` flag for the current pose. Two unit tests cover
+sort order and active highlighting.
+
+**Pose mode is now live (`crates/ui/src/modes.rs`).**
+- Added `LeftSection::PoseGallery`.
+- `POSE_SECTIONS = [PoseGallery, SkeletonTree, Model, Diagnostics]`.
+- `EditorMode::Pose` is now in the `implemented()` list. The existing
+  `implemented_modes_have_sections` test passes for Pose.
+
+**Left panel Pose Gallery section (`crates/ui/src/layout.rs`).**
+New `SidePanelAction` variants: `ApplyPose`, `SavePose { name }`, `DeletePose`,
+`ResetPose`. New `SidePanelStatus` fields: `pose_gallery` and `active_pose_id`.
+`draw_pose_gallery_section` renders an inline name input + Save + Reset toolbar
+above a scroll list of gallery rows with apply-on-click and trash-icon delete.
+Empty state shown when no poses are saved yet.
+
+**Desktop runtime integration (`apps/avatar_desktop/src/app.rs`).**
+- `App` gains `saved_poses: Vec<SavedPose>` and `active_pose_id: Option<String>`.
+- `AppSnapshot::Avatar` gains `active_pose_id` for coherent undo.
+- `App::new` loads poses from `user_data/poses/` at startup.
+- `save_current_pose` snapshots the current bone overrides to disk and adds the
+  pose to the in-memory list.
+- `delete_pose` removes the file and list entry.
+- `populate_*` block builds `pose_gallery` rows each frame.
+- `CommandRuntime for App` implements `validate_pose_apply/reset` and
+  `pose_apply/reset`; both call `invalidate_pose_cache()` for immediate render.
+
+**Agent-readable pose export.**
+Deterministic capture now writes:
+- `user_data/debug_screenshots/latest_poses.json`
+
+Shape:
+```json
+{ "saved_poses": [], "active_pose_id": null }
+```
+
+### File map
+
+```
++ apps/avatar_desktop/src/pose_io.rs     SavedPose, BoneOverrideEntry, I/O helpers + 1 test
+M apps/avatar_desktop/src/app.rs         runtime fields, startup load, snapshot, dispatch,
+                                          CommandRuntime impl, populate, agent capture
+M apps/avatar_desktop/src/main.rs        mod pose_io
+M apps/avatar_desktop/Cargo.toml         + serde workspace dep
+M crates/commands/src/command.rs         PoseApplyPayload, PoseResetPayload, CommandName variants
+M crates/commands/src/context.rs         validate_pose_apply/reset + execute trait methods
+M crates/commands/src/router.rs          pose arms + MemoryState + 2 tests
+M crates/commands/src/lib.rs             re-export pose payloads
++ crates/ui/src/pose_gallery.rs          PoseGalleryRow, build_pose_gallery + 2 tests
+M crates/ui/src/lib.rs                   pub mod pose_gallery + re-exports
+M crates/ui/src/layout.rs               SidePanelAction + SidePanelStatus pose fields
+                                          + draw_pose_gallery_section
+M crates/ui/src/modes.rs               LeftSection::PoseGallery, POSE_SECTIONS,
+                                          Pose → implemented()
+M .gitignore                             + /user_data/poses/*.json
++ user_data/poses/.gitkeep
++ crates/qa/tests/pose_authoring.rs     latest_poses.json integration test
+M docs/handover_progress.md             this entry
+```
+
+### Verification
+
+- `cargo fmt --all -- --check` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test --workspace` → **144 passed, 0 failed**.
+
+The new QA test confirms deterministic capture writes `latest_poses.json` with
+an empty `saved_poses` array in a clean workspace.
+
+### Known limitations / follow-ups
+
+- Bone transforms are still edited via inspector drag fields only; no
+  viewport drag manipulation yet.
+- No mirror-pose operation (flip left↔right via existing `mirror_bone` metadata).
+- No pose import from external `.gltf` / `.bvh` files.
+- Pose blending / layering (multiple poses mixed by weight) is Stage 25+.
+- The `SceneObjectKind::Pose` variant exists in the scene graph but is not
+  yet populated; poses are tracked via app-level runtime state for now.
+
+### Next step
+
+**Stage 25: Animation.** Pose mode now provides the static single-frame
+foundation; Stage 25 adds keyframe timelines, clip authoring, and playback
+controls to build on top of it.
+
+## Stage 23 shipped - Rig Editor (Codex, 2026-05-17)
+
+Stage 23 makes Rig mode real. The editor now has a proper skeleton tree,
+bone metadata editing, attachment-point CRUD, and live skeleton validation
+surfaced in both the UI and deterministic agent output. Just as importantly,
+all real rig edits now route through the Stage 18 command backbone, so undo,
+redo, tests, and future agent automation all stay on the same path.
+
+This stage is intentionally focused on rig metadata and structure, not mesh
+topology editing or viewport drag-manipulation. Bones remain the authored
+skeleton from the loaded asset, but we can now inspect and annotate that rig
+in a first-class way.
+
+### What's new
+
+**Scene-level skeleton validation (`crates/scene/`).**
+`scene` now depends on `animation` and exposes
+`SkeletonValidationReport { errors, warnings }` plus
+`SceneGraph::validate_skeleton(&SceneId)`. Validation currently checks:
+- required MVP bones from `avatar_skeleton_v1`
+- mirror-bone references resolve
+- attachment points are parented to bones
+- attachment points declare at least one compatible slot
+
+The crate also gains metadata helpers:
+- `SceneGraph::set_metadata`
+- `SceneGraph::remove_metadata`
+
+Three unit tests cover metadata round-tripping, missing-bone failure, and a
+clean MVP skeleton + attachment case.
+
+**Rig mode now has a real left panel (`crates/ui/src/modes.rs`,
+`crates/ui/src/layout.rs`, new `crates/ui/src/skeleton_tree.rs`).**
+Stage 22's Rig placeholder has been replaced with live sections:
+- skeleton validation summary
+- hierarchical bone / attachment tree
+- collapse state per subtree
+- object selection from the tree
+
+`ui::build_skeleton_tree(...)` flattens the scene graph into a stable,
+depth-aware outline for the side panel. Two unit tests cover depth and
+collapse behavior.
+
+**Inspector support for rig metadata and attachments (`crates/ui/src/inspector.rs`).**
+Inspector models now include:
+- bone display name
+- translation / rotation / scale lock flags
+- mirror-bone choice
+- attachment point list and editing state
+- skeleton validation report
+
+Bone details now render editable rig metadata above the existing transform
+editor. Skeleton details render attachment-point editors and an add button.
+
+**New `skeleton.*` commands (`crates/commands/`).**
+Stage 23 adds six undoable rig commands:
+- `skeleton.set_bone_display_name`
+- `skeleton.set_bone_lock_flags`
+- `skeleton.set_bone_mirror`
+- `skeleton.add_attachment_point`
+- `skeleton.remove_attachment_point`
+- `skeleton.set_attachment_point`
+
+These follow the same Stage 18 pattern as the rest of the editor:
+payload -> router validation -> runtime execute -> snapshot-backed undo.
+
+Router tests now cover display-name undo/redo and attachment add/remove
+round trips.
+
+**Desktop runtime integration (`apps/avatar_desktop/src/app.rs`).**
+`App` now owns:
+- `bone_metadata: HashMap<String, BoneRigMetadata>`
+- `attachment_points: BTreeMap<String, AttachmentPointRuntime>`
+- `collapsed_bones: BTreeSet<String>`
+- `attachment_counter: u64`
+
+Snapshot restore preserves rig metadata and attachment points, so Stage 18
+history continues to work across rig edits. Static-mode resets and body swaps
+clear rig-specific runtime state cleanly.
+
+Rig metadata is also mirrored into the logical `SceneGraph`, so bones and
+attachments are now part of the stable-ID scene model introduced in Stage 19.
+
+**Transform locks now mean something.**
+Stage 21 added transform editing and Stage 23 wires bone lock metadata into
+that path. If a bone is marked translation-, rotation-, or scale-locked, the
+corresponding transform commands are rejected with clear validation errors
+instead of silently mutating the rig.
+
+**Agent-readable validation export.**
+Deterministic capture now writes:
+- `user_data/debug_screenshots/latest_skeleton_validation.json`
+
+That gives coding agents a compact way to ask "is the current rig valid?"
+without scraping the UI.
+
+### File map
+
+```
+M crates/scene/Cargo.toml                 + animation dependency
+M crates/scene/src/lib.rs                 skeleton validation, metadata helpers
+                                           + 3 tests
+M crates/ui/Cargo.toml                    + serde_json dependency
+M crates/ui/src/lib.rs                    re-export skeleton tree helpers
+M crates/ui/src/modes.rs                  Rig mode now real, SkeletonTree section
+M crates/ui/src/inspector.rs              bone metadata, attachments,
+                                           validation-aware inspector models
+M crates/ui/src/layout.rs                 rig tree UI, validation summary,
+                                           attachment editor, new rig actions
++ crates/ui/src/skeleton_tree.rs          flattened skeleton/attachment tree
+                                           + 2 tests
+M crates/commands/src/command.rs          skeleton payloads + command variants
+M crates/commands/src/context.rs          CommandRuntime rig methods
+M crates/commands/src/lib.rs              re-export rig payloads
+M crates/commands/src/router.rs           rig command validation/execute
+                                           + router tests
+M apps/avatar_desktop/src/app.rs          rig runtime state, command dispatch,
+                                           validation export, scene sync
++ crates/qa/tests/rig_editor.rs           deterministic capture validation smoke
+```
+
+### Verification
+
+The full workspace is green after Stage 23:
+
+- `cargo fmt --all -- --check`
+- `cargo check --workspace`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+
+Result: **141 passed, 0 failed**.
+
+The new QA test confirms deterministic capture writes
+`latest_skeleton_validation.json` and that the shipped sample rig currently
+validates with no errors or warnings.
+
+### Known limitations / follow-ups
+
+- No bone creation, deletion, or topology editing yet.
+- No viewport picking/dragging gizmos for rig edits yet.
+- Attachment creation defaults to the first available bone and seeds
+  `Accessory` compatibility to keep the initial flow simple.
+- Skeleton validation is recomputed from the scene graph on demand rather than
+  maintained as a cached service.
+
+### Next step
+
+Stage 24 is the natural follow-on: pose authoring on top of the now-editable
+rig shell.
 
 ## Stage 22 shipped - Editor Modes and Top Mode Bar (Codex, 2026-05-17)
 
