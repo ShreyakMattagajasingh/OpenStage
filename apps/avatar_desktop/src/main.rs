@@ -103,7 +103,10 @@ fn load_dotenv() {
     let cwd_env = std::env::current_dir().ok().map(|d| d.join(".env"));
     let exe_candidates = std::env::current_exe().ok().into_iter().flat_map(|exe| {
         let p = exe.parent().map(|d| d.join(".env"));
-        let pp = exe.parent().and_then(|d| d.parent()).map(|d| d.join(".env"));
+        let pp = exe
+            .parent()
+            .and_then(|d| d.parent())
+            .map(|d| d.join(".env"));
         p.into_iter().chain(pp)
     });
 

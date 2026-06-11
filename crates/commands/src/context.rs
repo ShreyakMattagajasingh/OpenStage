@@ -4,14 +4,15 @@ use crate::{
     AnimationInsertKeyframePayload, AnimationSetActiveClipPayload, AvatarEquipAssetPayload,
     CommandError, CommandPayload, EditorSetModePayload, ExpressionApplyPresetPayload,
     ExpressionSetBlendWeightPayload, MaterialSetColorPayload, MeshGeneratePayload,
-    MeshMoveVertexPayload, MeshMoveVerticesPayload, PoseApplyPayload, PoseResetPayload,
-    ProjectClosePayload, ProjectNewPayload, ProjectOpenPayload, ProjectSaveAsPayload,
-    ProjectSavePayload, ProjectValidatePayload, SceneSetLockedPayload, SceneSetVisiblePayload,
-    SelectionSetPayload, SkeletonAddAttachmentPointPayload, SkeletonRemoveAttachmentPointPayload,
-    SkeletonSetAttachmentPointPayload, SkeletonSetBoneDisplayNamePayload,
-    SkeletonSetBoneLockFlagsPayload, SkeletonSetBoneMirrorPayload, TransformApplyDeltaPayload,
-    TransformResetPayload, TransformSetRotationPayload, TransformSetScalePayload,
-    TransformSetTranslationPayload, ValidationResult,
+    MeshMoveVertexPayload, MeshMoveVerticesPayload, MeshSculptRegionPayload, PoseApplyPayload,
+    PoseResetPayload, ProjectClosePayload, ProjectNewPayload, ProjectOpenPayload,
+    ProjectSaveAsPayload, ProjectSavePayload, ProjectValidatePayload, SceneSetLockedPayload,
+    SceneSetVisiblePayload, SelectionSetPayload, SkeletonAddAttachmentPointPayload,
+    SkeletonRemoveAttachmentPointPayload, SkeletonSetAttachmentPointPayload,
+    SkeletonSetBoneDisplayNamePayload, SkeletonSetBoneLockFlagsPayload,
+    SkeletonSetBoneMirrorPayload, TransformApplyDeltaPayload, TransformResetPayload,
+    TransformSetRotationPayload, TransformSetScalePayload, TransformSetTranslationPayload,
+    ValidationResult,
 };
 
 pub trait CommandRuntime {
@@ -94,6 +95,7 @@ pub trait CommandRuntime {
             CommandPayload::MeshMoveVertex(p) => self.validate_mesh_move_vertex(p),
             CommandPayload::MeshMoveVertices(p) => self.validate_mesh_move_vertices(p),
             CommandPayload::MeshGenerate(p) => self.validate_mesh_generate(p),
+            CommandPayload::MeshSculptRegion(p) => self.validate_mesh_sculpt_region(p),
             CommandPayload::ProjectNew(p) => self.validate_project_new(p),
             CommandPayload::ProjectOpen(p) => self.validate_project_open(p),
             CommandPayload::ProjectSave(p) => self.validate_project_save(p),
@@ -292,10 +294,7 @@ pub trait CommandRuntime {
     fn validate_mesh_move_vertex(&self, _payload: &MeshMoveVertexPayload) -> ValidationResult {
         ValidationResult::valid()
     }
-    fn mesh_move_vertex(
-        &mut self,
-        _payload: &MeshMoveVertexPayload,
-    ) -> Result<(), CommandError> {
+    fn mesh_move_vertex(&mut self, _payload: &MeshMoveVertexPayload) -> Result<(), CommandError> {
         Ok(())
     }
 
@@ -313,6 +312,18 @@ pub trait CommandRuntime {
         ValidationResult::valid()
     }
     fn mesh_generate(&mut self, _payload: &MeshGeneratePayload) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// AI sculpt — runtimes that own an editable mesh override both methods to
+    /// resolve the part/centre target and apply the tapered region transform.
+    fn validate_mesh_sculpt_region(&self, payload: &MeshSculptRegionPayload) -> ValidationResult {
+        payload.basic_validation()
+    }
+    fn mesh_sculpt_region(
+        &mut self,
+        _payload: &MeshSculptRegionPayload,
+    ) -> Result<(), CommandError> {
         Ok(())
     }
 

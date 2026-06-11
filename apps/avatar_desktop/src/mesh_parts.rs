@@ -180,11 +180,9 @@ pub fn spatial_regions(
 
     let mut acc: HashMap<ColorBucket, (usize, [f32; 3], [f32; 3])> = HashMap::new();
     for (pos, bucket) in positions.iter().zip(buckets).take(total) {
-        let entry = acc.entry(*bucket).or_insert((
-            0,
-            [f32::INFINITY; 3],
-            [f32::NEG_INFINITY; 3],
-        ));
+        let entry = acc
+            .entry(*bucket)
+            .or_insert((0, [f32::INFINITY; 3], [f32::NEG_INFINITY; 3]));
         entry.0 += 1;
         for ((mn, mx), p) in entry.1.iter_mut().zip(entry.2.iter_mut()).zip(pos.iter()) {
             *mn = mn.min(*p);
@@ -465,8 +463,14 @@ mod tests {
         ];
         let regions = spatial_regions(&positions, &buckets, 0.01);
         assert_eq!(regions.len(), 2);
-        let yellow = regions.iter().find(|r| r.bucket == ColorBucket::Yellow).unwrap();
-        let orange = regions.iter().find(|r| r.bucket == ColorBucket::Orange).unwrap();
+        let yellow = regions
+            .iter()
+            .find(|r| r.bucket == ColorBucket::Yellow)
+            .unwrap();
+        let orange = regions
+            .iter()
+            .find(|r| r.bucket == ColorBucket::Orange)
+            .unwrap();
         assert!(yellow.bbox_max[0] < 1.0, "yellow stays near origin");
         assert!(orange.bbox_min[0] > 4.0, "orange stays far +X");
     }
@@ -515,22 +519,34 @@ mod tests {
         let (lo, hi) = ([0.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
         let beak = region(ColorBucket::Orange, 50, 8.0); // high Y
         let foot = region(ColorBucket::Orange, 50, 1.0); // low Y
-        assert_eq!(label_region(&beak, lo, hi, CharacterType::Bird, false), "BEAK");
-        assert_eq!(label_region(&foot, lo, hi, CharacterType::Bird, false), "FOOT");
+        assert_eq!(
+            label_region(&beak, lo, hi, CharacterType::Bird, false),
+            "BEAK"
+        );
+        assert_eq!(
+            label_region(&foot, lo, hi, CharacterType::Bird, false),
+            "FOOT"
+        );
     }
 
     #[test]
     fn bird_black_upper_is_eye() {
         let (lo, hi) = ([0.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
         let eye = region(ColorBucket::Black, 20, 8.0);
-        assert_eq!(label_region(&eye, lo, hi, CharacterType::Bird, false), "EYE");
+        assert_eq!(
+            label_region(&eye, lo, hi, CharacterType::Bird, false),
+            "EYE"
+        );
     }
 
     #[test]
     fn bird_largest_yellow_is_body() {
         let (lo, hi) = ([0.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
         let body = region(ColorBucket::Yellow, 2000, 5.0);
-        assert_eq!(label_region(&body, lo, hi, CharacterType::Bird, true), "BODY");
+        assert_eq!(
+            label_region(&body, lo, hi, CharacterType::Bird, true),
+            "BODY"
+        );
     }
 
     #[test]

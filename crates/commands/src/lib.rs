@@ -15,7 +15,7 @@ pub use command::{
     CommandEnvelope, CommandName, CommandPayload, CommandResult, CommandSource,
     EditorSetModePayload, ExpressionApplyPresetPayload, ExpressionSetBlendWeightPayload,
     MaterialSetColorPayload, MaterialTarget, MeshGeneratePayload, MeshMoveVertexPayload,
-    MeshMoveVerticesPayload, PoseApplyPayload, PoseResetPayload,
+    MeshMoveVerticesPayload, MeshSculptRegionPayload, PoseApplyPayload, PoseResetPayload,
     ProjectClosePayload, ProjectNewPayload, ProjectOpenPayload, ProjectSaveAsPayload,
     ProjectSavePayload, ProjectValidatePayload, SceneSetLockedPayload, SceneSetVisiblePayload,
     SelectionClearPayload, SelectionSetPayload, SkeletonAddAttachmentPointPayload,

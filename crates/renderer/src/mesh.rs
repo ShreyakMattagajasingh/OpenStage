@@ -235,7 +235,10 @@ mod tests {
             Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
             Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
         ];
-        assert!(patch_positions(&mut verts, &[[7.0, 8.0, 9.0], [1.0, 1.0, 1.0]]));
+        assert!(patch_positions(
+            &mut verts,
+            &[[7.0, 8.0, 9.0], [1.0, 1.0, 1.0]]
+        ));
         assert_eq!(verts[0].pos, [7.0, 8.0, 9.0]);
         assert_eq!(verts[1].pos, [1.0, 1.0, 1.0]);
         // Other attributes are untouched.
@@ -245,7 +248,10 @@ mod tests {
     #[test]
     fn patch_positions_rejects_length_mismatch() {
         let mut verts = [Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0])];
-        assert!(!patch_positions(&mut verts, &[[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]));
+        assert!(!patch_positions(
+            &mut verts,
+            &[[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]
+        ));
         // Unchanged on rejection.
         assert_eq!(verts[0].pos, [0.0, 0.0, 0.0]);
     }

@@ -142,12 +142,29 @@ mod tests {
     #[test]
     fn tokens_are_crisp_monochrome() {
         // High-contrast: bright text, near-black canvas, bright accent.
-        assert!(relative_luminance(TOKENS.text) >= 0.85, "text must be bright");
-        assert!(relative_luminance(TOKENS.bg) <= 0.08, "bg must be near-black");
-        assert!(relative_luminance(TOKENS.accent) >= 0.8, "accent must be bright");
+        assert!(
+            relative_luminance(TOKENS.text) >= 0.85,
+            "text must be bright"
+        );
+        assert!(
+            relative_luminance(TOKENS.bg) <= 0.08,
+            "bg must be near-black"
+        );
+        assert!(
+            relative_luminance(TOKENS.accent) >= 0.8,
+            "accent must be bright"
+        );
         // Monochrome: the accent has almost no colour spread (it's a neutral).
-        let max = TOKENS.accent.r().max(TOKENS.accent.g()).max(TOKENS.accent.b());
-        let min = TOKENS.accent.r().min(TOKENS.accent.g()).min(TOKENS.accent.b());
+        let max = TOKENS
+            .accent
+            .r()
+            .max(TOKENS.accent.g())
+            .max(TOKENS.accent.b());
+        let min = TOKENS
+            .accent
+            .r()
+            .min(TOKENS.accent.g())
+            .min(TOKENS.accent.b());
         assert!(max - min <= 24, "accent should be near-neutral grey/white");
     }
 

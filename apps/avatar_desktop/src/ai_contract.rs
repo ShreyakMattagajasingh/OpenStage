@@ -106,6 +106,23 @@ static COMMAND_SPECS: &[(&str, &[CommandSpec])] = &[
         ],
     ),
     (
+        "MESH",
+        &[CommandSpec {
+            name: "mesh.sculpt_region",
+            description: "Sculpt a region of the LOADED mesh: tapered translate + per-axis \
+                          scale about the region centre (make the beak longer, the head \
+                          bigger, the belly flatter…). Fully undoable.",
+            payload_example: r#"{"part": "BEAK", "translation": [0, 0, 0], "scale": [1.0, 1.0, 1.4]}"#,
+            constraints: Some(
+                "part: a detected VISUAL MESH PART role (see CHARACTER ANALYSIS) — or pass \
+                 \"center\": [x, y, z] (world coords) instead. scale: per-axis about the \
+                 region centre, must be > 0 (1.0 = unchanged). translation: world units — \
+                 read part centres for scale, keep deltas small. Optional radiusFrac: \
+                 0–1 fraction of model size (omit for auto from the part's bounds).",
+            ),
+        }],
+    ),
+    (
         "SCENE",
         &[
             CommandSpec {
@@ -130,6 +147,7 @@ static COMMAND_SPECS: &[(&str, &[CommandSpec])] = &[
 fn priority_categories(mode: &str) -> &'static [&'static str] {
     match mode {
         "expression" => &["EXPRESSION", "MATERIAL"],
+        "mesh_edit" => &["MESH", "MATERIAL"],
         "pose" => &["POSE", "EXPRESSION"],
         "animation" => &["ANIMATION", "POSE", "EXPRESSION"],
         "material" => &["MATERIAL", "EXPRESSION"],
@@ -524,8 +542,11 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
         • Expression — set a facial expression preset and blend weight.\n\
         • Material — recolour equipped slots.   • Asset — search the catalogue.\n\
         • Export — render a PNG or GIF.\n\
-        When the user asks \"how do I X\", name the mode AND the concrete control. Mesh\n\
-        sculpting is done by the user with the mouse — describe it, don't propose a command.\n",
+        When the user asks \"how do I X\", name the mode AND the concrete control.\n\
+        Mesh sculpting works two ways: the user drags vertices with the mouse, OR you\n\
+        propose a mesh.sculpt_region command targeting a detected part (\"make the\n\
+        beak longer\" → scale the BEAK region). Prefer the command when the user asks\n\
+        for a concrete shape change.\n",
     );
 
     // ── Proposal format ───────────────────────────────────────────────────────
@@ -690,7 +711,10 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
                     ));
                 }
                 out.push_str(
-                    "\nThis model has NO embedded skeleton, so animation commands cannot run\n\
+                    "\nYou CAN reshape these parts directly: propose mesh.sculpt_region with\n\
+                    the part role above (e.g. {\"part\": \"BEAK\", \"scale\": [1, 1, 1.5]} to\n\
+                    lengthen the beak along Z). Use the part centres for translation deltas.\n\
+                    \nThis model has NO embedded skeleton, so animation commands cannot run\n\
                     yet. You CAN describe a bone layout that attaches to the parts above\n\
                     (e.g. a BEAK bone at the beak region) so it could be rigged + animated.\n",
                 );
@@ -911,6 +935,43 @@ mod tests {
     }
 
     #[test]
+    fn prompt_includes_mesh_sculpt_command() {
+        let prompt = build_system_prompt(&sample_context());
+        assert!(
+            prompt.contains("mesh.sculpt_region"),
+            "sculpt command must be in the contract"
+        );
+        assert!(
+            prompt.contains("radiusFrac"),
+            "sculpt constraints must name the optional radius field"
+        );
+    }
+
+    #[test]
+    fn mesh_edit_mode_prioritises_mesh_commands() {
+        let mut ctx = sample_context();
+        ctx.current_mode = "mesh_edit".to_string();
+        let prompt = build_system_prompt(&ctx);
+        let mesh_pos = prompt.find("mesh.sculpt_region").expect("sculpt listed");
+        let expr_pos = prompt
+            .find("expression.apply_preset")
+            .expect("expression listed");
+        assert!(
+            mesh_pos < expr_pos,
+            "MESH category must be listed before EXPRESSION in mesh_edit mode"
+        );
+    }
+
+    #[test]
+    fn rigless_parts_prompt_offers_part_sculpting() {
+        let prompt = build_system_prompt(&rigless_duck_context());
+        assert!(
+            prompt.contains("propose mesh.sculpt_region with"),
+            "rigless parts section must tell the AI it can sculpt detected parts"
+        );
+    }
+
+    #[test]
     fn prompt_includes_all_expression_preset_values() {
         let prompt = build_system_prompt(&sample_context());
         for preset in &["neutral", "happy", "sad", "surprised", "angry"] {
@@ -969,7 +1030,10 @@ mod tests {
             "sculpt brush control described so the AI can guide 'make it fatter'"
         );
         for mode in &["Pose", "Animation", "Expression", "Export", "Rig"] {
-            assert!(prompt.contains(mode), "mode {mode} should appear in the guide");
+            assert!(
+                prompt.contains(mode),
+                "mode {mode} should appear in the guide"
+            );
         }
     }
 

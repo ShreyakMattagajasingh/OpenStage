@@ -415,7 +415,10 @@ mod tests {
     fn assert_valid_mesh(m: &GeneratedMesh) {
         assert!(!m.positions.is_empty(), "mesh has vertices");
         assert!(!m.indices.is_empty(), "mesh has triangles");
-        assert!(m.indices.len().is_multiple_of(3), "indices form whole triangles");
+        assert!(
+            m.indices.len().is_multiple_of(3),
+            "indices form whole triangles"
+        );
         let n = m.positions.len() as u32;
         assert!(m.indices.iter().all(|&i| i < n), "indices in range");
         assert!(
@@ -619,7 +622,11 @@ mod tests {
                 .iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| {
-                    let (va, vb) = if want_max { (a[axis], b[axis]) } else { (-a[axis], -b[axis]) };
+                    let (va, vb) = if want_max {
+                        (a[axis], b[axis])
+                    } else {
+                        (-a[axis], -b[axis])
+                    };
                     va.partial_cmp(&vb).unwrap()
                 })
                 .map(|(i, _)| i)

@@ -19,13 +19,22 @@ fn agent_capture_writes_latest_mesh_gen_json() {
     let body = std::fs::read_to_string(&path).expect("read latest_mesh_gen.json");
     let parsed: Value = serde_json::from_str(&body).expect("valid JSON");
 
-    assert!(parsed.get("error").map(Value::is_null).unwrap_or(false), "no parse error");
+    assert!(
+        parsed.get("error").map(Value::is_null).unwrap_or(false),
+        "no parse error"
+    );
     assert_eq!(
         parsed.get("part_count").and_then(Value::as_u64),
         Some(4),
         "fixed bird has 4 primitives"
     );
-    let verts = parsed.get("vertex_count").and_then(Value::as_u64).unwrap_or(0);
-    let tris = parsed.get("triangle_count").and_then(Value::as_u64).unwrap_or(0);
+    let verts = parsed
+        .get("vertex_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tris = parsed
+        .get("triangle_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     assert!(verts > 0 && tris > 0, "assembled mesh has geometry");
 }

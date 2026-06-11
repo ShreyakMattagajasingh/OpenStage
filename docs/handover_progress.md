@@ -1,6 +1,46 @@
 # Avatar Studio Handover / Progress Check
 
-Last updated: 2026-05-30
+Last updated: 2026-06-11
+
+## Stage 38 shipped — AI Part Sculpting (`mesh.sculpt_region`) (Claude Fable, 2026-06-11)
+
+The AI can now *reshape* the loaded mesh with one command instead of describing
+mouse gestures. "Make the beak longer" → the AI proposes
+`mesh.sculpt_region {part: "BEAK", scale: [1, 1, 1.5]}`; the app resolves the
+part to its Stage 37 vertex region, applies a tapered translate/scale via the
+existing `transform_region` math, and the edit is fully undoable.
+
+**`mesh.sculpt_region` command (commands crate).**
+- `MeshSculptRegionPayload { part?, center?, radius_frac, translation, scale }`
+  — target by detected part role (case-insensitive) OR explicit world centre.
+  `scale` serde-defaults to `[1,1,1]`; `radius_frac` 0 = derive from the part's
+  own bounds (or 0.15 × bbox diagonal for explicit centres).
+- `basic_validation()` on the payload (shared by all runtimes): target present,
+  finite numbers, positive scale, radius in 0..=1. `is_identity()` helper.
+- Default trait methods on `CommandRuntime`; router validate/execute arms route
+  through the generic snapshot-undo path. MemoryRuntime models a hard-edged
+  region for tests. 3 router tests incl. JSON-defaults round-trip.
+
+**App runtime (`apps/avatar_desktop/src/app.rs`).**
+- `ai_loaded_asset_name()` + `current_mesh_parts()` extracted from
+  `build_live_context` (now shared with sculpt resolution).
+- `resolve_sculpt_region(payload) -> (center, radius)` — part match against
+  Stage 37 analysis with an actionable not-found error listing detected roles;
+  part radius = 1.25 × part bbox half-diagonal (min 2% of mesh diagonal).
+- `validate_mesh_sculpt_region` rejects identity edits, missing mesh, and
+  unresolved parts; `mesh_sculpt_region` applies `transform_region` moves and
+  re-uploads GPU positions. `preview_command_payload` predicts the affected
+  vertex count for dry-run. 2 app tests (undo round-trip, validation).
+
+**AI contract (`ai_contract.rs`).**
+- New `MESH` command category with payload example + constraints;
+  `mesh_edit` mode prioritises it.
+- APP GUIDE rewritten: sculpting is now mouse OR `mesh.sculpt_region` proposal.
+- VISUAL MESH PARTS section now tells the AI it can sculpt the detected parts
+  directly. 3 new tests (spec present, mode priority, rigless sculpt hint).
+
+Verification: fmt + clippy clean, workspace suite green
+(commands 56, avatar_desktop 130).
 
 ## Proportional sculpting + completeness/AI-friendliness pass (Claude Opus, 2026-05-30)
 

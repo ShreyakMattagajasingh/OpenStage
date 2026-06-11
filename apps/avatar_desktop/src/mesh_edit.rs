@@ -19,11 +19,7 @@ use glam::{Mat4, Vec4};
 /// The returned point may lie outside `[0, viewport.x] × [0, viewport.y]` for
 /// points that are in front of the camera but outside the visible frustum;
 /// callers decide what "off-screen" means.
-pub fn project_to_screen(
-    world: [f32; 3],
-    view_proj: Mat4,
-    viewport: [f32; 2],
-) -> Option<[f32; 2]> {
+pub fn project_to_screen(world: [f32; 3], view_proj: Mat4, viewport: [f32; 2]) -> Option<[f32; 2]> {
     let clip = view_proj * Vec4::new(world[0], world[1], world[2], 1.0);
     if clip.w <= 0.0 {
         return None;
@@ -91,8 +87,7 @@ pub fn drag_delta_world(
     view_proj_inv: Mat4,
     viewport: [f32; 2],
 ) -> [f32; 3] {
-    let anchor_clip =
-        view_proj * Vec4::new(anchor_world[0], anchor_world[1], anchor_world[2], 1.0);
+    let anchor_clip = view_proj * Vec4::new(anchor_world[0], anchor_world[1], anchor_world[2], 1.0);
     if anchor_clip.w <= 0.0 {
         return [0.0, 0.0, 0.0];
     }
@@ -171,7 +166,11 @@ pub fn proportional_offsets(
     if radius <= 0.0 {
         out.push((
             anchor as u32,
-            [ap[0] + world_delta[0], ap[1] + world_delta[1], ap[2] + world_delta[2]],
+            [
+                ap[0] + world_delta[0],
+                ap[1] + world_delta[1],
+                ap[2] + world_delta[2],
+            ],
         ));
         return out;
     }
@@ -404,7 +403,10 @@ mod tests {
     fn project_then_pick_round_trips_to_same_vertex() {
         let (vp, _) = camera();
         let verts = [[0.0, 0.0, 0.0], [0.6, 0.3, 0.0], [-0.5, -0.4, 0.2]];
-        let screen: Vec<Option<[f32; 2]>> = verts.iter().map(|v| project_to_screen(*v, vp, [800.0, 600.0])).collect();
+        let screen: Vec<Option<[f32; 2]>> = verts
+            .iter()
+            .map(|v| project_to_screen(*v, vp, [800.0, 600.0]))
+            .collect();
 
         // Clicking exactly on each vertex's projection must pick that vertex.
         for (i, v) in verts.iter().enumerate() {
@@ -421,8 +423,10 @@ mod tests {
     fn pick_misses_when_cursor_between_far_apart_vertices() {
         let (vp, _) = camera();
         let verts = [[-0.8, 0.0, 0.0], [0.8, 0.0, 0.0]];
-        let screen: Vec<Option<[f32; 2]>> =
-            verts.iter().map(|v| project_to_screen(*v, vp, [800.0, 600.0])).collect();
+        let screen: Vec<Option<[f32; 2]>> = verts
+            .iter()
+            .map(|v| project_to_screen(*v, vp, [800.0, 600.0]))
+            .collect();
         // Midpoint between the two screen projections, with a tight threshold.
         let a = screen[0].unwrap();
         let b = screen[1].unwrap();
@@ -439,14 +443,8 @@ mod tests {
         let cursor_start = project(anchor, vp);
         let cursor_now = [cursor_start[0] + 60.0, cursor_start[1] - 40.0];
 
-        let world_delta = drag_delta_world(
-            cursor_start,
-            cursor_now,
-            anchor,
-            vp,
-            vp_inv,
-            [800.0, 600.0],
-        );
+        let world_delta =
+            drag_delta_world(cursor_start, cursor_now, anchor, vp, vp_inv, [800.0, 600.0]);
         let new_world = [
             anchor[0] + world_delta[0],
             anchor[1] + world_delta[1],
@@ -466,11 +464,7 @@ mod tests {
     fn drag_round_trip_holds_at_off_center_camera_angle() {
         // Same invariant but from an orbited camera (yaw + pitch) and a vertex
         // away from the origin — guards against axis-alignment luck.
-        let view = Mat4::look_at_rh(
-            Vec3::new(3.0, 2.0, 4.0),
-            Vec3::new(0.2, 0.5, -0.1),
-            Vec3::Y,
-        );
+        let view = Mat4::look_at_rh(Vec3::new(3.0, 2.0, 4.0), Vec3::new(0.2, 0.5, -0.1), Vec3::Y);
         let proj = Mat4::perspective_rh(50f32.to_radians(), 800.0 / 600.0, 0.1, 100.0);
         let vp = proj * view;
         let vp_inv = vp.inverse();
@@ -489,7 +483,10 @@ mod tests {
         let err = ((reprojected[0] - cursor_now[0]).powi(2)
             + (reprojected[1] - cursor_now[1]).powi(2))
         .sqrt();
-        assert!(err < 1.0, "off-center drag should reproject within 1px, got {err}px");
+        assert!(
+            err < 1.0,
+            "off-center drag should reproject within 1px, got {err}px"
+        );
     }
 
     // ── Chunk 8 — Vertex overlay ─────────────────────────────────────────────
@@ -569,7 +566,11 @@ mod tests {
         assert_eq!(by_idx.get(&0), Some(&[0.0, 2.0, 0.0]));
         // half-radius vertex: weight = falloff(0.5) = (1-0.25)^2 = 0.5625 → dy = 1.125
         let mid = by_idx.get(&1).expect("half-radius vertex affected");
-        assert!((mid[1] - 1.125).abs() < 1e-4, "expected dy 1.125, got {}", mid[1]);
+        assert!(
+            (mid[1] - 1.125).abs() < 1e-4,
+            "expected dy 1.125, got {}",
+            mid[1]
+        );
         assert_eq!(mid[0], 0.5, "x unchanged");
         // edge and far vertices not moved
         assert!(!by_idx.contains_key(&2), "edge vertex (weight 0) excluded");
@@ -592,7 +593,13 @@ mod tests {
             [5.0, 0.0, 0.0], // outside → untouched
         ];
         // Scale x2 on X about the center, no translation, radius 1.
-        let moves = transform_region(&positions, [0.0, 0.0, 0.0], 1.0, [0.0, 0.0, 0.0], [2.0, 1.0, 1.0]);
+        let moves = transform_region(
+            &positions,
+            [0.0, 0.0, 0.0],
+            1.0,
+            [0.0, 0.0, 0.0],
+            [2.0, 1.0, 1.0],
+        );
         let by_idx: std::collections::HashMap<u32, [f32; 3]> = moves.into_iter().collect();
         // center vertex: d=0 → target=center → stays at 0 (scaling a point at center is identity)
         assert_eq!(by_idx.get(&0), Some(&[0.0, 0.0, 0.0]));
@@ -608,7 +615,13 @@ mod tests {
     fn transform_region_translates_region() {
         let positions = vec![[0.0, 0.0, 0.0], [0.3, 0.0, 0.0]];
         // Pure translation +Y by 1, radius 1, scale identity.
-        let moves = transform_region(&positions, [0.0, 0.0, 0.0], 1.0, [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]);
+        let moves = transform_region(
+            &positions,
+            [0.0, 0.0, 0.0],
+            1.0,
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
         let by_idx: std::collections::HashMap<u32, [f32; 3]> = moves.into_iter().collect();
         // center moves full +1 in Y
         assert!((by_idx.get(&0).unwrap()[1] - 1.0).abs() < 1e-4);
@@ -681,7 +694,10 @@ mod tests {
         let cursor = [400.0, 300.0];
         let delta = drag_delta_world(cursor, cursor, [0.0, 0.0, 0.0], vp, vp_inv, [800.0, 600.0]);
         let mag = (delta[0].powi(2) + delta[1].powi(2) + delta[2].powi(2)).sqrt();
-        assert!(mag < 1e-4, "zero cursor delta must give zero world delta, got {delta:?}");
+        assert!(
+            mag < 1e-4,
+            "zero cursor delta must give zero world delta, got {delta:?}"
+        );
     }
 
     #[test]

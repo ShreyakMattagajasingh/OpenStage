@@ -28,8 +28,8 @@ use commands::{
     CommandEnvelope, CommandError, CommandPayload, CommandRouter, CommandRuntime, CommandSource,
     DryRunBatchReport, ExpressionApplyPresetPayload, ExpressionSetBlendWeightPayload,
     HistoryExportOptions, MaterialSetColorPayload, MaterialTarget, MeshGeneratePayload,
-    MeshMoveVertexPayload, MeshMoveVerticesPayload, PoseApplyPayload, PoseResetPayload,
-    PredictedChange, SelectionSetPayload, ValidationResult,
+    MeshMoveVertexPayload, MeshMoveVerticesPayload, MeshSculptRegionPayload, PoseApplyPayload,
+    PoseResetPayload, PredictedChange, SelectionSetPayload, ValidationResult,
 };
 use egui_notify::{Anchor, Toast, ToastLevel, Toasts};
 use engine_core::{resolve_paths, Config, FrameClock, FrameSample, FrameStats, ResolvedPaths};
@@ -541,7 +541,10 @@ impl App {
                 if config.editor.ai_model.is_empty() {
                     config.editor.ai_model = provider.default_model().to_string();
                 }
-                tracing::info!(provider = provider.label(), "AI key loaded from environment");
+                tracing::info!(
+                    provider = provider.label(),
+                    "AI key loaded from environment"
+                );
                 (provider, key)
             }
             None => (AiProvider::default(), String::new()),
@@ -1110,11 +1113,7 @@ impl App {
     }
 
     /// World→local new position of the dragged vertex for the current cursor.
-    fn mesh_edit_drag_new_local(
-        &self,
-        drag: MeshDragState,
-        cursor: [f64; 2],
-    ) -> Option<[f32; 3]> {
+    fn mesh_edit_drag_new_local(&self, drag: MeshDragState, cursor: [f64; 2]) -> Option<[f32; 3]> {
         let (vp, model) = (self.mesh_edit_view_proj?, self.mesh_edit_model?);
         let [_, _, vw, vh] = self.mesh_edit_viewport;
         let anchor_world = model.transform_point3(Vec3::from(drag.original_local));
@@ -3286,6 +3285,102 @@ impl App {
     }
 
     /// Build the Stage 33 structured live context for the AI system prompt.
+    /// Best available name for the loaded asset (for character recognition).
+    /// A statically-loaded body (e.g. the rubber duck) is the most specific
+    /// identity — prefer its catalog name. `current_character_name` is only
+    /// meaningful for a real avatar; in static mode it's the placeholder
+    /// "Avatar", which would defeat character recognition.
+    fn ai_loaded_asset_name(&self) -> String {
+        if let Some(id) = self.static_asset_id.as_deref() {
+            self.catalog
+                .as_ref()
+                .and_then(|c| c.find(id).ok().flatten())
+                .map(|m| m.display_name)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| self.static_label.clone())
+        } else if !self.current_character_name.is_empty() {
+            self.current_character_name.clone()
+        } else {
+            self.static_label.clone()
+        }
+    }
+
+    /// Stage 37 visual part analysis of the current editable mesh. Empty when
+    /// the mesh has no texture (nothing to colour-classify).
+    fn current_mesh_parts(&self, loaded_asset_name: &str) -> Vec<crate::mesh_parts::VisualPart> {
+        if self.mesh_texture.is_none() {
+            return Vec::new();
+        }
+        let character = ai_contract::detect_character(&[loaded_asset_name]);
+        crate::mesh_parts::analyze_mesh_parts(
+            &self.editable_mesh.positions,
+            &self.mesh_uvs,
+            self.mesh_texture.as_ref(),
+            character,
+        )
+    }
+
+    /// Resolve a sculpt payload's target to a world-space `(center, radius)`.
+    /// Part names are matched case-insensitively against the Stage 37 visual
+    /// parts of the loaded mesh; explicit centres pass through with the radius
+    /// expressed as a fraction of the mesh bbox diagonal.
+    fn resolve_sculpt_region(
+        &self,
+        payload: &MeshSculptRegionPayload,
+    ) -> Result<([f32; 3], f32), String> {
+        let diag = crate::mesh_edit::bbox_diagonal(&self.editable_mesh.positions);
+        if diag <= 0.0 {
+            return Err("no editable mesh loaded".to_string());
+        }
+        if let Some(part) = payload
+            .part
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let parts = self.current_mesh_parts(&self.ai_loaded_asset_name());
+            let target = parts
+                .iter()
+                .find(|vp| vp.role.eq_ignore_ascii_case(part))
+                .ok_or_else(|| {
+                    let known: Vec<&str> = parts.iter().map(|p| p.role.as_str()).collect();
+                    format!(
+                        "part '{part}' not detected on this mesh (detected: [{}]) — \
+                         pass an explicit `center` instead",
+                        known.join(", ")
+                    )
+                })?;
+            let center = [
+                (target.bbox_min[0] + target.bbox_max[0]) * 0.5,
+                (target.bbox_min[1] + target.bbox_max[1]) * 0.5,
+                (target.bbox_min[2] + target.bbox_max[2]) * 0.5,
+            ];
+            let radius = if payload.radius_frac > 0.0 {
+                payload.radius_frac * diag
+            } else {
+                // Enclose the part's own bounds, with margin so the falloff
+                // still gives the part's edge meaningful weight.
+                let d = [
+                    target.bbox_max[0] - target.bbox_min[0],
+                    target.bbox_max[1] - target.bbox_min[1],
+                    target.bbox_max[2] - target.bbox_min[2],
+                ];
+                let half_diag = 0.5 * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                (half_diag * 1.25).max(diag * 0.02)
+            };
+            Ok((center, radius))
+        } else if let Some(center) = payload.center {
+            let frac = if payload.radius_frac > 0.0 {
+                payload.radius_frac
+            } else {
+                0.15 // sensible default brush for an explicit centre
+            };
+            Ok((center, frac * diag))
+        } else {
+            Err("either `part` or `center` must be provided".to_string())
+        }
+    }
+
     fn build_live_context(&self) -> LiveContext {
         let current_mode = serde_json::to_value(self.current_mode)
             .ok()
@@ -3366,35 +3461,13 @@ impl App {
             })
             .unwrap_or_default();
 
-        // Best available name for the loaded asset (for character recognition).
-        // A statically-loaded body (e.g. the rubber duck) is the most specific
-        // identity — prefer its catalog name. `current_character_name` is only
-        // meaningful for a real avatar; in static mode it's the placeholder
-        // "Avatar", which would defeat character recognition.
-        let loaded_asset_name = if let Some(id) = self.static_asset_id.as_deref() {
-            self.catalog
-                .as_ref()
-                .and_then(|c| c.find(id).ok().flatten())
-                .map(|m| m.display_name)
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| self.static_label.clone())
-        } else if !self.current_character_name.is_empty() {
-            self.current_character_name.clone()
-        } else {
-            self.static_label.clone()
-        };
+        let loaded_asset_name = self.ai_loaded_asset_name();
 
         // Stage 37 — recognise visual parts of an unrigged textured mesh so the
         // AI can reason about a rigless character (e.g. the rubber duck). Only
         // meaningful when there is no skeleton; skip the work otherwise.
-        let mesh_parts = if skeleton_bones.is_empty() && self.mesh_texture.is_some() {
-            let character = ai_contract::detect_character(&[loaded_asset_name.as_str()]);
-            crate::mesh_parts::analyze_mesh_parts(
-                &self.editable_mesh.positions,
-                &self.mesh_uvs,
-                self.mesh_texture.as_ref(),
-                character,
-            )
+        let mesh_parts = if skeleton_bones.is_empty() {
+            self.current_mesh_parts(&loaded_asset_name)
         } else {
             Vec::new()
         };
@@ -4973,22 +5046,22 @@ impl App {
 
         // Stage 36 — compute vertex overlay dots before the egui closure so the
         // paint loop captures only locals (avoids borrowing self twice).
-        let (mesh_overlay_dots, mesh_overlay_origin) =
-            if self.current_mode == EditorMode::MeshEdit {
-                let screen = self.mesh_edit_screen_positions();
-                let dots = crate::mesh_edit::compute_vertex_dots(
-                    &screen,
-                    self.editable_mesh.selected_vertex,
-                    3.0,
-                    6.0,
-                );
-                (
-                    dots,
-                    [self.mesh_edit_viewport[0], self.mesh_edit_viewport[1]],
-                )
-            } else {
-                (Vec::new(), [0.0, 0.0])
-            };
+        let (mesh_overlay_dots, mesh_overlay_origin) = if self.current_mode == EditorMode::MeshEdit
+        {
+            let screen = self.mesh_edit_screen_positions();
+            let dots = crate::mesh_edit::compute_vertex_dots(
+                &screen,
+                self.editable_mesh.selected_vertex,
+                3.0,
+                6.0,
+            );
+            (
+                dots,
+                [self.mesh_edit_viewport[0], self.mesh_edit_viewport[1]],
+            )
+        } else {
+            (Vec::new(), [0.0, 0.0])
+        };
 
         // --- 1. Run an egui frame --------------------------------------------
         let window = self.window.as_ref()?;
@@ -5528,9 +5601,7 @@ impl ApplicationHandler for App {
                 if !egui_consumed {
                     // In Mesh Edit mode, an active vertex drag takes priority over
                     // camera orbit; otherwise fall through to normal camera control.
-                    if self.current_mode == EditorMode::MeshEdit
-                        && self.mesh_edit_drag.is_some()
-                    {
+                    if self.current_mode == EditorMode::MeshEdit && self.mesh_edit_drag.is_some() {
                         self.mesh_edit_update_drag([position.x, position.y]);
                     } else if let Some(last) = self.mouse.last_pos {
                         let dx = (position.x - last.x) as f32;
@@ -6708,7 +6779,10 @@ impl CommandRuntime for App {
         ValidationResult::valid()
     }
 
-    fn mesh_move_vertices(&mut self, payload: &MeshMoveVerticesPayload) -> Result<(), CommandError> {
+    fn mesh_move_vertices(
+        &mut self,
+        payload: &MeshMoveVerticesPayload,
+    ) -> Result<(), CommandError> {
         for (&idx, &pos) in payload.indices.iter().zip(&payload.new_positions) {
             self.editable_mesh.move_vertex(idx, pos);
         }
@@ -6776,6 +6850,55 @@ impl CommandRuntime for App {
         self.enter_static_mode(mesh, material, label);
         self.static_asset_id = None;
         self.sync_scene_graph();
+        Ok(())
+    }
+
+    // ── AI sculpt (mesh.sculpt_region) ─────────────────────────────────────────
+
+    fn validate_mesh_sculpt_region(&self, payload: &MeshSculptRegionPayload) -> ValidationResult {
+        let basics = payload.basic_validation();
+        if !basics.valid {
+            return basics;
+        }
+        if self.editable_mesh.positions.is_empty() {
+            return ValidationResult::error("NO_MESH", "no editable mesh loaded");
+        }
+        if payload.is_identity() {
+            return ValidationResult::error(
+                "IDENTITY_EDIT",
+                "translation is zero and scale is 1.0 — the sculpt would change nothing",
+            );
+        }
+        match self.resolve_sculpt_region(payload) {
+            Ok(_) => ValidationResult::valid(),
+            Err(e) => ValidationResult::error("REGION_UNRESOLVED", e),
+        }
+    }
+
+    fn mesh_sculpt_region(
+        &mut self,
+        payload: &MeshSculptRegionPayload,
+    ) -> Result<(), CommandError> {
+        let (center, radius) = self
+            .resolve_sculpt_region(payload)
+            .map_err(CommandError::Runtime)?;
+        let moves = crate::mesh_edit::transform_region(
+            &self.editable_mesh.positions,
+            center,
+            radius,
+            payload.translation,
+            payload.scale,
+        );
+        if moves.is_empty() {
+            return Err(CommandError::Runtime(
+                "sculpt region contains no vertices".to_string(),
+            ));
+        }
+        for (idx, pos) in moves {
+            self.editable_mesh.move_vertex(idx, pos);
+        }
+        self.mesh_edits_applied += 1;
+        self.upload_editable_mesh_positions();
         Ok(())
     }
 
@@ -7097,6 +7220,43 @@ impl CommandRuntime for App {
                 self.avatar.equipped(p.slot).map(str::to_string),
                 p.asset_id.clone(),
             )],
+            CommandPayload::MeshSculptRegion(p) => {
+                let target = p
+                    .part
+                    .clone()
+                    .or_else(|| {
+                        p.center
+                            .map(|c| format!("[{:.2},{:.2},{:.2}]", c[0], c[1], c[2]))
+                    })
+                    .unwrap_or_else(|| "?".to_string());
+                let affected = self
+                    .resolve_sculpt_region(p)
+                    .map(|(center, radius)| {
+                        crate::mesh_edit::transform_region(
+                            &self.editable_mesh.positions,
+                            center,
+                            radius,
+                            p.translation,
+                            p.scale,
+                        )
+                        .len()
+                    })
+                    .unwrap_or(0);
+                vec![PredictedChange::new(
+                    format!("mesh.region.{target}"),
+                    Some(format!("{} vertices unchanged", affected)),
+                    format!(
+                        "{} vertices sculpted (translate [{:.2},{:.2},{:.2}], scale [{:.2},{:.2},{:.2}])",
+                        affected,
+                        p.translation[0],
+                        p.translation[1],
+                        p.translation[2],
+                        p.scale[0],
+                        p.scale[1],
+                        p.scale[2]
+                    ),
+                )]
+            }
             _ => Vec::new(),
         }
     }
@@ -7143,6 +7303,81 @@ mod tests {
             object_ids: vec!["missing".to_string()],
         });
         assert!(!invalid.valid);
+    }
+
+    #[test]
+    fn mesh_sculpt_region_center_moves_region_and_undoes() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.editable_mesh.set_geometry(
+            vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            vec![0, 1, 2],
+        );
+        let env = app.command(
+            CommandSource::Test,
+            CommandPayload::MeshSculptRegion(MeshSculptRegionPayload {
+                part: None,
+                center: Some([0.0, 0.0, 0.0]),
+                radius_frac: 0.05, // 0.5 world units on this 10-unit mesh
+                translation: [0.0, 1.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            }),
+        );
+        app.execute_command(env).unwrap();
+        assert!(
+            app.editable_mesh.positions[0][1] > 0.9,
+            "centre vertex lifted by ~full delta, got {:?}",
+            app.editable_mesh.positions[0]
+        );
+        assert!(
+            app.editable_mesh.positions[1][1] > 0.5,
+            "nearby vertex lifted with falloff"
+        );
+        assert_eq!(
+            app.editable_mesh.positions[2],
+            [10.0, 0.0, 0.0],
+            "far vertex untouched"
+        );
+
+        let undo = app.command(CommandSource::Test, CommandPayload::HistoryUndo);
+        app.execute_command(undo).unwrap();
+        assert_eq!(app.editable_mesh.positions[0], [0.0, 0.0, 0.0]);
+        assert_eq!(app.editable_mesh.positions[1], [0.1, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mesh_sculpt_region_validation_rejects_identity_and_unknown_part() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.editable_mesh
+            .set_geometry(vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], vec![0, 1]);
+
+        let identity = app.validate_mesh_sculpt_region(&MeshSculptRegionPayload {
+            part: None,
+            center: Some([0.0, 0.0, 0.0]),
+            radius_frac: 0.2,
+            translation: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        });
+        assert!(!identity.valid, "identity edit rejected");
+
+        // No texture loaded → no detected parts → part target must fail with
+        // an actionable message.
+        let unknown = app.validate_mesh_sculpt_region(&MeshSculptRegionPayload {
+            part: Some("BEAK".to_string()),
+            center: None,
+            radius_frac: 0.0,
+            translation: [0.0, 0.5, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        });
+        assert!(!unknown.valid, "unknown part rejected");
+
+        let ok = app.validate_mesh_sculpt_region(&MeshSculptRegionPayload {
+            part: None,
+            center: Some([0.0, 0.0, 0.0]),
+            radius_frac: 0.0, // default brush
+            translation: [0.0, 0.5, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        });
+        assert!(ok.valid, "explicit centre with default radius accepted");
     }
 
     #[test]
@@ -7203,18 +7438,20 @@ mod tests {
         let mut app = App::new(StartupOptions::default()).unwrap();
         app.editable_mesh
             .set_geometry(vec![[0.0, 0.0, 0.0]], vec![0]);
-        assert!(!app
-            .validate_mesh_move_vertex(&MeshMoveVertexPayload {
+        assert!(
+            !app.validate_mesh_move_vertex(&MeshMoveVertexPayload {
                 vertex_index: 9,
                 new_position: [0.0, 0.0, 0.0],
             })
-            .valid);
-        assert!(!app
-            .validate_mesh_move_vertex(&MeshMoveVertexPayload {
+            .valid
+        );
+        assert!(
+            !app.validate_mesh_move_vertex(&MeshMoveVertexPayload {
                 vertex_index: 0,
                 new_position: [f32::NAN, 0.0, 0.0],
             })
-            .valid);
+            .valid
+        );
     }
 
     /// Helper: dispatch a mesh.move_vertex command through the real router.
@@ -7252,10 +7489,22 @@ mod tests {
             app.execute_command(env).expect("undo");
         };
         undo(&mut app);
-        assert_eq!(app.editable_mesh.positions[2], [2.0, 2.0, 2.0], "2nd edit undone");
-        assert_eq!(app.editable_mesh.positions[0], [9.0, 0.0, 0.0], "1st edit still applied");
+        assert_eq!(
+            app.editable_mesh.positions[2],
+            [2.0, 2.0, 2.0],
+            "2nd edit undone"
+        );
+        assert_eq!(
+            app.editable_mesh.positions[0],
+            [9.0, 0.0, 0.0],
+            "1st edit still applied"
+        );
         undo(&mut app);
-        assert_eq!(app.editable_mesh.positions[0], [0.0, 0.0, 0.0], "1st edit undone");
+        assert_eq!(
+            app.editable_mesh.positions[0],
+            [0.0, 0.0, 0.0],
+            "1st edit undone"
+        );
 
         // Redo both.
         let redo = |app: &mut App| {
@@ -7263,9 +7512,17 @@ mod tests {
             app.execute_command(env).expect("redo");
         };
         redo(&mut app);
-        assert_eq!(app.editable_mesh.positions[0], [9.0, 0.0, 0.0], "1st edit redone");
+        assert_eq!(
+            app.editable_mesh.positions[0],
+            [9.0, 0.0, 0.0],
+            "1st edit redone"
+        );
         redo(&mut app);
-        assert_eq!(app.editable_mesh.positions[2], [0.0, 0.0, 9.0], "2nd edit redone");
+        assert_eq!(
+            app.editable_mesh.positions[2],
+            [0.0, 0.0, 9.0],
+            "2nd edit redone"
+        );
     }
 
     #[test]

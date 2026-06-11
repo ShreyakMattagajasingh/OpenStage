@@ -75,6 +75,8 @@ pub enum CommandName {
     MeshMoveVertices,
     #[serde(rename = "mesh.generate")]
     MeshGenerate,
+    #[serde(rename = "mesh.sculpt_region")]
+    MeshSculptRegion,
     #[serde(rename = "history.undo")]
     HistoryUndo,
     #[serde(rename = "history.redo")]
@@ -128,6 +130,7 @@ impl CommandName {
             Self::MeshMoveVertex => "mesh.move_vertex",
             Self::MeshMoveVertices => "mesh.move_vertices",
             Self::MeshGenerate => "mesh.generate",
+            Self::MeshSculptRegion => "mesh.sculpt_region",
             Self::HistoryUndo => "history.undo",
             Self::HistoryRedo => "history.redo",
             Self::LegacyUndoable => "legacy.undoable",
@@ -242,6 +245,8 @@ pub enum CommandPayload {
     MeshMoveVertices(MeshMoveVerticesPayload),
     #[serde(rename = "mesh.generate")]
     MeshGenerate(MeshGeneratePayload),
+    #[serde(rename = "mesh.sculpt_region")]
+    MeshSculptRegion(MeshSculptRegionPayload),
     #[serde(rename = "history.undo")]
     HistoryUndo,
     #[serde(rename = "history.redo")]
@@ -295,6 +300,7 @@ impl CommandPayload {
             Self::MeshMoveVertex(_) => CommandName::MeshMoveVertex,
             Self::MeshMoveVertices(_) => CommandName::MeshMoveVertices,
             Self::MeshGenerate(_) => CommandName::MeshGenerate,
+            Self::MeshSculptRegion(_) => CommandName::MeshSculptRegion,
             Self::HistoryUndo => CommandName::HistoryUndo,
             Self::HistoryRedo => CommandName::HistoryRedo,
             Self::LegacyUndoable { .. } => CommandName::LegacyUndoable,
@@ -529,6 +535,83 @@ pub struct MeshGeneratePayload {
     /// Short label describing what was generated (e.g. "duck (4 primitives)").
     #[serde(default)]
     pub summary: String,
+}
+
+/// AI sculpt — apply a tapered translate + per-axis scale to a spherical
+/// region of the editable mesh. The region is targeted either by a detected
+/// `part` name (resolved by the runtime from mesh-part analysis, e.g. "BEAK")
+/// or by an explicit world-space `center`. The effect falls off smoothly
+/// toward the region edge, so the change blends into the surrounding mesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshSculptRegionPayload {
+    /// Detected part name (case-insensitive). Takes precedence over `center`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// Explicit world-space region centre. Required when `part` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<[f32; 3]>,
+    /// Region radius as a fraction (0..=1] of the mesh bbox diagonal.
+    /// 0 = let the runtime derive the radius from the part's own bounds.
+    #[serde(default)]
+    pub radius_frac: f32,
+    /// World-space translation applied to the region (tapered by falloff).
+    #[serde(default)]
+    pub translation: [f32; 3],
+    /// Per-axis scale about the region centre. 1.0 = unchanged.
+    #[serde(default = "unit_scale")]
+    pub scale: [f32; 3],
+}
+
+fn unit_scale() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+impl MeshSculptRegionPayload {
+    /// Runtime-independent validation: target present, finite numbers,
+    /// positive scale, radius fraction in range. Runtimes layer mesh-aware
+    /// checks (e.g. "part not found") on top of this.
+    pub fn basic_validation(&self) -> crate::ValidationResult {
+        let part_given = self
+            .part
+            .as_deref()
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        if !part_given && self.center.is_none() {
+            return crate::ValidationResult::error(
+                "NO_TARGET",
+                "either `part` or `center` must be provided",
+            );
+        }
+        let mut nums = self
+            .center
+            .iter()
+            .flatten()
+            .chain(self.translation.iter())
+            .chain(self.scale.iter())
+            .chain(std::iter::once(&self.radius_frac));
+        if !nums.all(|v| v.is_finite()) {
+            return crate::ValidationResult::error("NON_FINITE", "all values must be finite");
+        }
+        if self.scale.iter().any(|&s| s <= 0.0) {
+            return crate::ValidationResult::error(
+                "BAD_SCALE",
+                "scale components must be > 0 (1.0 = unchanged)",
+            );
+        }
+        if !(0.0..=1.0).contains(&self.radius_frac) {
+            return crate::ValidationResult::error(
+                "BAD_RADIUS",
+                "radiusFrac must be within 0.0..=1.0 (fraction of mesh size)",
+            );
+        }
+        crate::ValidationResult::valid()
+    }
+
+    /// True when the payload would not move any vertex (identity edit).
+    pub fn is_identity(&self) -> bool {
+        self.translation == [0.0, 0.0, 0.0] && self.scale == [1.0, 1.0, 1.0]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

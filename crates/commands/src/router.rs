@@ -28,13 +28,14 @@ mod tests {
         AnimationInsertKeyframePayload, AnimationSetActiveClipPayload, AvatarEquipAssetPayload,
         CommandSource, EditorSetModePayload, ExpressionApplyPresetPayload,
         ExpressionSetBlendWeightPayload, MaterialSetColorPayload, MaterialTarget,
-        MeshGeneratePayload, MeshMoveVertexPayload, MeshMoveVerticesPayload, PoseApplyPayload,
-        PoseResetPayload, SceneSetLockedPayload, SceneSetVisiblePayload, SelectionClearPayload,
-        SelectionSetPayload, SkeletonAddAttachmentPointPayload,
-        SkeletonRemoveAttachmentPointPayload, SkeletonSetAttachmentPointPayload,
-        SkeletonSetBoneDisplayNamePayload, SkeletonSetBoneLockFlagsPayload,
-        SkeletonSetBoneMirrorPayload, TransformApplyDeltaPayload, TransformResetPayload,
-        TransformSetRotationPayload, TransformSetScalePayload, TransformSetTranslationPayload,
+        MeshGeneratePayload, MeshMoveVertexPayload, MeshMoveVerticesPayload,
+        MeshSculptRegionPayload, PoseApplyPayload, PoseResetPayload, SceneSetLockedPayload,
+        SceneSetVisiblePayload, SelectionClearPayload, SelectionSetPayload,
+        SkeletonAddAttachmentPointPayload, SkeletonRemoveAttachmentPointPayload,
+        SkeletonSetAttachmentPointPayload, SkeletonSetBoneDisplayNamePayload,
+        SkeletonSetBoneLockFlagsPayload, SkeletonSetBoneMirrorPayload, TransformApplyDeltaPayload,
+        TransformResetPayload, TransformSetRotationPayload, TransformSetScalePayload,
+        TransformSetTranslationPayload,
     };
 
     type AttachmentState = (String, String, [f32; 3], [f32; 4], [f32; 3], Vec<Slot>);
@@ -849,6 +850,45 @@ mod tests {
             self.state.mesh_positions = payload.positions.clone();
             Ok(())
         }
+
+        fn validate_mesh_sculpt_region(
+            &self,
+            payload: &MeshSculptRegionPayload,
+        ) -> ValidationResult {
+            let basics = payload.basic_validation();
+            if !basics.valid {
+                return basics;
+            }
+            // MemoryRuntime models no part analysis — explicit centre only.
+            if payload.center.is_none() {
+                return ValidationResult::error(
+                    "PART_UNRESOLVED",
+                    "memory runtime resolves explicit centers only",
+                );
+            }
+            ValidationResult::valid()
+        }
+
+        fn mesh_sculpt_region(
+            &mut self,
+            payload: &MeshSculptRegionPayload,
+        ) -> Result<(), CommandError> {
+            // Simplified semantics for tests: hard-edged region, no falloff.
+            let c = payload
+                .center
+                .ok_or_else(|| CommandError::Runtime("no center".into()))?;
+            let radius = payload.radius_frac * 10.0; // fixture-scale radius
+            for p in &mut self.state.mesh_positions {
+                let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+                let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if dist <= radius {
+                    for k in 0..3 {
+                        p[k] = c[k] + d[k] * payload.scale[k] + payload.translation[k];
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     fn env(payload: CommandPayload) -> CommandEnvelope {
@@ -1643,7 +1683,10 @@ mod tests {
                 new_position: [0.0, 0.0, 0.0],
             })),
         );
-        assert!(!out_of_range.valid, "out-of-range index must fail validation");
+        assert!(
+            !out_of_range.valid,
+            "out-of-range index must fail validation"
+        );
 
         let nan = router.validate(
             &runtime,
@@ -1659,8 +1702,7 @@ mod tests {
     fn mesh_move_vertices_applies_all_and_is_undoable() {
         let mut runtime = MemoryRuntime::default();
         let mut router = CommandRouter::default();
-        runtime.state.mesh_positions =
-            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        runtime.state.mesh_positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
 
         router
             .execute(
@@ -1673,7 +1715,11 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.state.mesh_positions[0], [0.0, 5.0, 0.0]);
         assert_eq!(runtime.state.mesh_positions[2], [2.0, 5.0, 0.0]);
-        assert_eq!(runtime.state.mesh_positions[1], [1.0, 0.0, 0.0], "untouched");
+        assert_eq!(
+            runtime.state.mesh_positions[1],
+            [1.0, 0.0, 0.0],
+            "untouched"
+        );
 
         router
             .execute(&mut runtime, env(CommandPayload::HistoryUndo))
@@ -1703,6 +1749,87 @@ mod tests {
             })),
         );
         assert!(!oor.valid, "out-of-range rejected");
+    }
+
+    #[test]
+    fn mesh_sculpt_region_applies_and_is_undoable() {
+        let mut runtime = MemoryRuntime::default();
+        let mut router = CommandRouter::default();
+        runtime.state.mesh_positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
+
+        router
+            .execute(
+                &mut runtime,
+                env(CommandPayload::MeshSculptRegion(MeshSculptRegionPayload {
+                    part: None,
+                    center: Some([0.0, 0.0, 0.0]),
+                    radius_frac: 0.5, // fixture radius 5.0
+                    translation: [0.0, 2.0, 0.0],
+                    scale: [3.0, 1.0, 1.0],
+                })),
+            )
+            .unwrap();
+        // in-region: scaled about center then translated
+        assert_eq!(runtime.state.mesh_positions[0], [0.0, 2.0, 0.0]);
+        assert_eq!(runtime.state.mesh_positions[1], [3.0, 2.0, 0.0]);
+        // far vertex untouched
+        assert_eq!(runtime.state.mesh_positions[2], [100.0, 0.0, 0.0]);
+
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryUndo))
+            .unwrap();
+        assert_eq!(runtime.state.mesh_positions[1], [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mesh_sculpt_region_validation_rejects_bad_payloads() {
+        let runtime = MemoryRuntime::default();
+        let router = CommandRouter::default();
+        let no_target = router.validate(
+            &runtime,
+            &env(CommandPayload::MeshSculptRegion(MeshSculptRegionPayload {
+                part: None,
+                center: None,
+                radius_frac: 0.2,
+                translation: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            })),
+        );
+        assert!(!no_target.valid, "missing part AND center rejected");
+        let bad_scale = router.validate(
+            &runtime,
+            &env(CommandPayload::MeshSculptRegion(MeshSculptRegionPayload {
+                part: None,
+                center: Some([0.0, 0.0, 0.0]),
+                radius_frac: 0.2,
+                translation: [0.0, 0.0, 0.0],
+                scale: [0.0, 1.0, 1.0],
+            })),
+        );
+        assert!(!bad_scale.valid, "zero scale component rejected");
+        let bad_radius = router.validate(
+            &runtime,
+            &env(CommandPayload::MeshSculptRegion(MeshSculptRegionPayload {
+                part: None,
+                center: Some([0.0, 0.0, 0.0]),
+                radius_frac: 1.5,
+                translation: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            })),
+        );
+        assert!(!bad_radius.valid, "radius_frac > 1 rejected");
+    }
+
+    #[test]
+    fn mesh_sculpt_region_payload_round_trips_json_with_defaults() {
+        // The AI omits optional fields — defaults must fill in scale=1 etc.
+        let json = r#"{ "part": "BEAK", "translation": [0.0, 0.1, 0.0] }"#;
+        let payload: MeshSculptRegionPayload = serde_json::from_str(json).unwrap();
+        assert_eq!(payload.part.as_deref(), Some("BEAK"));
+        assert_eq!(payload.scale, [1.0, 1.0, 1.0], "scale defaults to identity");
+        assert_eq!(payload.radius_frac, 0.0, "radius defaults to part-derived");
+        assert!(payload.basic_validation().valid);
+        assert!(!payload.is_identity());
     }
 
     #[test]
@@ -2197,6 +2324,9 @@ impl<S: Clone> CommandRouter<S> {
                 runtime.validate_mesh_move_vertices(payload)
             }
             CommandPayload::MeshGenerate(payload) => runtime.validate_mesh_generate(payload),
+            CommandPayload::MeshSculptRegion(payload) => {
+                runtime.validate_mesh_sculpt_region(payload)
+            }
             CommandPayload::ProjectNew(payload) => runtime.validate_project_new(payload),
             CommandPayload::ProjectOpen(payload) => runtime.validate_project_open(payload),
             CommandPayload::ProjectSave(payload) => runtime.validate_project_save(payload),
@@ -2450,13 +2580,14 @@ impl<S: Clone> CommandRouter<S> {
                     CommandPayload::ExpressionSetBlendWeight(payload) => {
                         runtime.expression_set_blend_weight(payload)?
                     }
-                    CommandPayload::MeshMoveVertex(payload) => {
-                        runtime.mesh_move_vertex(payload)?
-                    }
+                    CommandPayload::MeshMoveVertex(payload) => runtime.mesh_move_vertex(payload)?,
                     CommandPayload::MeshMoveVertices(payload) => {
                         runtime.mesh_move_vertices(payload)?
                     }
                     CommandPayload::MeshGenerate(payload) => runtime.mesh_generate(payload)?,
+                    CommandPayload::MeshSculptRegion(payload) => {
+                        runtime.mesh_sculpt_region(payload)?
+                    }
                     CommandPayload::EditorSetMode(_)
                     | CommandPayload::AnimationSetActiveClip(_)
                     | CommandPayload::ProjectNew(_)
