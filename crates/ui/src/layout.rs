@@ -147,6 +147,8 @@ pub enum SidePanelAction {
     SetExportTransparent(bool),
     ExportPng,
     ExportGif,
+    /// Write the loaded model, with any sculpting, to a .glb file.
+    ExportGlb,
     UnequipSlot(Slot),
     /// User dragged the color picker for `slot`. Value is sRGB.
     SetSlotColor(Slot, [f32; 3]),
@@ -287,8 +289,6 @@ pub enum SidePanelAction {
     AiSendMessage(String),
     /// Stage 31: user cleared the chat history.
     AiClearChat,
-    /// Stage 31: user changed the AI provider ("anthropic" | "openai").
-    AiSetProvider(String),
     /// Stage 31: user changed the model override string.
     AiSetModel(String),
     /// Stage 31: user typed/pasted an API key (not stored to disk).
@@ -390,8 +390,6 @@ pub struct SidePanelStatus {
     pub ai_loading: bool,
     /// Stage 31: last API error, if any.
     pub ai_last_error: Option<String>,
-    /// Stage 31: active provider label ("Anthropic (Claude)" / "OpenAI (GPT-4o)").
-    pub ai_provider_label: String,
     /// Stage 31: current model override (empty = provider default).
     pub ai_model: String,
     /// Stage 32: current parsed response kind ("chat" / "command_proposal" / "parse_error").
@@ -913,6 +911,15 @@ pub fn draw_side_panel(
                             .clicked()
                             {
                                 action = Some(SidePanelAction::ExportGif);
+                            }
+                            if components::secondary_button(
+                                ui,
+                                icons::FILE_ARROW_DOWN,
+                                "Export model (GLB)",
+                            )
+                            .clicked()
+                            {
+                                action = Some(SidePanelAction::ExportGlb);
                             }
                             if let Some(label) = &status.last_export_label {
                                 ui.label(
@@ -2309,34 +2316,12 @@ fn draw_ai_chat_section(
     components::section(ui, "AI Assistant", icons::SPARKLE, |ui| {
         // ── Provider + Model settings (collapsible) ──────────────────────────
         egui::CollapsingHeader::new(
-            RichText::new(format!("  {}", status.ai_provider_label))
+            RichText::new("  OpenAI settings")
                 .small()
                 .color(theme::TOKENS.text_subtle),
         )
         .id_salt("ai-settings")
         .show(ui, |ui| {
-            // Provider selector
-            ui.label(
-                RichText::new("Provider")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            for (label, key) in &[
-                ("Anthropic (Claude)", "anthropic"),
-                ("OpenAI (GPT-4o)", "openai"),
-            ] {
-                let selected = status.ai_provider_label == *label;
-                if ui
-                    .selectable_label(selected, RichText::new(*label).small())
-                    .clicked()
-                    && !selected
-                {
-                    *action = Some(SidePanelAction::AiSetProvider((*key).to_string()));
-                }
-            }
-
-            ui.add_space(theme::space::S1);
-
             // API key (session-only, not saved to disk)
             ui.label(
                 RichText::new("API key (not saved)")

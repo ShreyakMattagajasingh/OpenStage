@@ -53,7 +53,7 @@ use ui::{
     EditorMode, EquippedSlotRow, SavedCharacterRow, SidePanelAction, SidePanelStatus,
 };
 
-use crate::ai_chat::{self, AiChat, AiProvider};
+use crate::ai_chat::{self, AiChat};
 use crate::ai_contract::{self, LiveContext};
 use crate::ai_proposal::{self, AiCommandProposal, AiResponseKind, ParsedAiResponse};
 use crate::clip_io::{self, SavedClip};
@@ -61,8 +61,8 @@ use crate::face_textures;
 use crate::pose_io::{self, BoneOverrideEntry, SavedPose};
 use crate::project::{
     self as project_format, ProjectAvatarState, ProjectBoneMetadata, ProjectClip, ProjectClipTrack,
-    ProjectEquippedSlot, ProjectExportSettings, ProjectFileV1, ProjectKeyframe,
-    ProjectObjectOverride, ProjectPose, ProjectSkeletonState,
+    ProjectEquippedSlot, ProjectExportSettings, ProjectFileV1, ProjectKeyframe, ProjectMeshEdit,
+    ProjectModel, ProjectObjectOverride, ProjectPose, ProjectSkeletonState,
 };
 use winit::{
     application::ApplicationHandler,
@@ -180,6 +180,12 @@ fn default_slot_tint(slot: Slot) -> [f32; 4] {
     }
 }
 
+fn project_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .add_filter("OpenStage project", &["json"])
+        .set_title("OpenStage project")
+}
+
 fn timestamp_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -267,6 +273,21 @@ struct MeshDragState {
     original_local: [f32; 3],
 }
 
+/// Asset id given to a rigged body loaded from a file (it has no catalog row).
+const CUSTOM_BODY_ID: &str = "custom_body";
+
+/// Where the model on screen came from. Undo and project files use this to
+/// load it again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ModelSource {
+    /// The placeholder cube.
+    #[default]
+    Placeholder,
+    Asset(String),
+    File(PathBuf),
+    Generated,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum AppSnapshot {
@@ -284,9 +305,10 @@ pub enum AppSnapshot {
         active_clip_id: Option<String>,
         expression_blend_weight: f32,
         editable_mesh: crate::mesh_edit::EditableMesh,
+        model_source: ModelSource,
     },
     Static {
-        asset_id: Option<String>,
+        model_source: ModelSource,
         label: String,
         selection: SceneSelection,
         object_overrides: HashMap<String, ObjectRuntimeOverrides>,
@@ -433,8 +455,6 @@ pub struct App {
     ai_response: Option<ParsedAiResponse>,
     /// Stage 32: dry-run analysis for the active AI proposal.
     ai_proposal_dry_run: Option<DryRunBatchReport>,
-    /// Stage 31: selected AI provider (matches config.editor.ai_provider).
-    ai_provider: AiProvider,
     /// Stage 31: session-only API key (not persisted to disk).
     ai_api_key: String,
 
@@ -472,6 +492,10 @@ pub struct App {
     /// `editable_mesh.positions`. Empty/None when no textured body is loaded.
     mesh_uvs: Vec<[f32; 2]>,
     mesh_texture: Option<image::DynamicImage>,
+    /// Where the current model was loaded from.
+    model_source: ModelSource,
+    /// Positions as loaded, so a saved project only stores real edits.
+    mesh_original_positions: Vec<[f32; 3]>,
     /// Stage 36 — projection state cached each frame so the mouse handler can
     /// pick/drag vertices (model matrix, camera view-proj, viewport in px).
     mesh_edit_view_proj: Option<Mat4>,
@@ -529,26 +553,16 @@ impl App {
         }
         let current_mode = config.editor.last_mode;
 
-        // Stage 0 — seed the AI key + provider from the environment (loaded from
-        // `.env` at startup). Key stays in memory only; we do persist the chosen
-        // provider/model to config so the UI label reflects the active provider.
-        let (env_provider, env_api_key) = match ai_chat::provider_key_from_env() {
-            Some((provider, key)) => {
-                config.editor.ai_provider = match provider {
-                    AiProvider::OpenAi => "openai".to_string(),
-                    AiProvider::Anthropic => "anthropic".to_string(),
-                };
-                if config.editor.ai_model.is_empty() {
-                    config.editor.ai_model = provider.default_model().to_string();
-                }
-                tracing::info!(
-                    provider = provider.label(),
-                    "AI key loaded from environment"
-                );
-                (provider, key)
-            }
-            None => (AiProvider::default(), String::new()),
-        };
+        // Stage 0 — seed the AI key from the environment (loaded from `.env` at
+        // startup). The key stays in memory only.
+        let env_api_key = ai_chat::api_key_from_env().unwrap_or_default();
+        if !env_api_key.is_empty() {
+            tracing::info!("AI key loaded from environment");
+        }
+        // A model saved by the removed Claude option would be rejected.
+        if config.editor.ai_model.starts_with("claude") {
+            config.editor.ai_model.clear();
+        }
 
         Ok(Self {
             startup_mode: options.mode,
@@ -597,7 +611,6 @@ impl App {
             ai_chat: AiChat::default(),
             ai_response: None,
             ai_proposal_dry_run: None,
-            ai_provider: env_provider,
             ai_api_key: env_api_key,
             camera: OrbitCamera::new(initial_aspect),
             light: Light::default(),
@@ -634,6 +647,8 @@ impl App {
             editable_mesh: crate::mesh_edit::EditableMesh::default(),
             mesh_uvs: Vec::new(),
             mesh_texture: None,
+            model_source: ModelSource::default(),
+            mesh_original_positions: Vec::new(),
             mesh_edit_view_proj: None,
             mesh_edit_model: None,
             mesh_edit_viewport: [0.0; 4],
@@ -891,10 +906,11 @@ impl App {
                 active_clip_id: self.active_clip_id.clone(),
                 expression_blend_weight: self.expression_blend_weight,
                 editable_mesh: self.editable_mesh.clone(),
+                model_source: self.model_source.clone(),
             }
         } else {
             AppSnapshot::Static {
-                asset_id: self.static_asset_id.clone(),
+                model_source: self.model_source.clone(),
                 label: self.static_label.clone(),
                 selection: self.scene_selection.clone(),
                 object_overrides: self.object_overrides.clone(),
@@ -931,20 +947,22 @@ impl App {
                 active_clip_id,
                 expression_blend_weight,
                 editable_mesh,
+                model_source,
             } => {
-                if let Some(body) = avatar.equipped(Slot::Body).map(str::to_owned) {
-                    self.load_asset_by_id(&body);
-                    for (slot, asset_id) in avatar.iter() {
-                        if slot != Slot::Body {
-                            self.load_asset_by_id(asset_id);
+                if avatar.equipped(Slot::Body).is_some() {
+                    // Only reload when the model or equipment really changed.
+                    if avatar.slots != self.avatar.slots
+                        || !self.shows_model(&model_source, &editable_mesh)
+                    {
+                        self.load_model(&model_source, &editable_mesh, "");
+                        for (slot, asset_id) in avatar.iter() {
+                            if slot != Slot::Body {
+                                self.load_asset_by_id(asset_id);
+                            }
                         }
                     }
                     for (slot, srgb) in &avatar.slot_colors {
-                        self.avatar.set_slot_color(*slot, *srgb);
-                        if let Some(rt) = self.equipped_slots.get_mut(slot) {
-                            rt.tint_srgb = *srgb;
-                            apply_tint_to_material(&mut rt.material, *srgb);
-                        }
+                        self.restore_slot_color(*slot, *srgb);
                     }
                     self.avatar.expression = avatar.expression;
                     self.panel_status.current_expression = avatar.expression;
@@ -984,7 +1002,7 @@ impl App {
                 self.apply_scene_selection(selection);
             }
             AppSnapshot::Static {
-                asset_id,
+                model_source,
                 label,
                 selection,
                 object_overrides,
@@ -992,10 +1010,10 @@ impl App {
                 attachment_points,
                 editable_mesh,
             } => {
-                if let Some(id) = asset_id {
-                    self.load_asset_by_id(&id);
-                } else {
-                    self.reset_to_cube();
+                if !self.shows_model(&model_source, &editable_mesh) {
+                    self.load_model(&model_source, &editable_mesh, &label);
+                }
+                if model_source == ModelSource::Placeholder {
                     self.static_label = label;
                     self.panel_status.current_mesh_label = self.static_label.clone();
                 }
@@ -1008,6 +1026,90 @@ impl App {
         }
         self.refresh_history_status();
         self.sync_scene_graph();
+    }
+
+    /// True when the model on screen is already the one `source` + `mesh`
+    /// describe, so only vertex positions may differ.
+    fn shows_model(&self, source: &ModelSource, mesh: &crate::mesh_edit::EditableMesh) -> bool {
+        self.model_source == *source
+            && self.editable_mesh.positions.len() == mesh.positions.len()
+            && self.editable_mesh.indices == mesh.indices
+    }
+
+    fn load_model(
+        &mut self,
+        source: &ModelSource,
+        mesh: &crate::mesh_edit::EditableMesh,
+        label: &str,
+    ) {
+        match source {
+            ModelSource::Asset(id) => self.load_asset_by_id(id),
+            ModelSource::File(path) => self.load_custom_glb(path),
+            ModelSource::Generated => {
+                self.install_generated_mesh(&mesh.positions, &mesh.indices, label.to_string())
+            }
+            ModelSource::Placeholder => self.reset_to_cube(),
+        }
+    }
+
+    /// Install generated geometry as a static, editable body. Headless (tests)
+    /// only the CPU-side mesh is updated.
+    fn install_generated_mesh(&mut self, positions: &[[f32; 3]], indices: &[u32], label: String) {
+        if let (Some(renderer), Some(scene)) = (self.renderer.as_ref(), self.scene.as_ref()) {
+            let normals = crate::mesh_gen::compute_normals(positions, indices);
+            let vertices: Vec<Vertex> = positions
+                .iter()
+                .zip(&normals)
+                .map(|(p, n)| Vertex::new(*p, *n, [0.0, 0.0]))
+                .collect();
+            let mesh = Mesh::from_data(
+                &renderer.gpu.device,
+                "ai_generated",
+                &vertices,
+                indices,
+                false,
+            );
+            let material = scene.make_material(
+                &renderer.gpu.device,
+                &renderer.gpu.queue,
+                None,
+                [0.7, 0.7, 0.75, 1.0],
+                "ai_generated",
+            );
+            self.enter_static_mode(mesh, material, label);
+        }
+        self.set_mesh_geometry(
+            positions.to_vec(),
+            indices.to_vec(),
+            vec![[0.0, 0.0]; positions.len()],
+            None,
+        );
+        self.model_source = ModelSource::Generated;
+        self.static_asset_id = None;
+        self.sync_scene_graph();
+    }
+
+    /// Make this the sculptable geometry of the model just loaded.
+    fn set_mesh_geometry(
+        &mut self,
+        positions: Vec<[f32; 3]>,
+        indices: Vec<u32>,
+        uvs: Vec<[f32; 2]>,
+        texture: Option<image::DynamicImage>,
+    ) {
+        self.mesh_original_positions = positions.clone();
+        self.editable_mesh.set_geometry(positions, indices);
+        self.mesh_uvs = uvs;
+        self.mesh_texture = texture;
+        self.mesh_edit_drag = None;
+    }
+
+    fn restore_slot_color(&mut self, slot: Slot, srgb: [f32; 3]) {
+        self.avatar.set_slot_color(slot, srgb);
+        if let Some(rt) = self.equipped_slots.get_mut(&slot) {
+            rt.tint_srgb = srgb;
+            apply_tint_to_material(&mut rt.material, srgb);
+        }
     }
 
     /// Apply a snapshotted editable mesh (undo/redo) and push the positions to
@@ -1934,7 +2036,8 @@ impl App {
         // Collect equipped slots.
         let mut slots: Vec<ProjectEquippedSlot> = Vec::new();
         for slot in avatar::Slot::ALL {
-            if let Some(asset_id) = self.avatar.equipped(slot) {
+            // A body loaded from a file is recorded in `model`, not as a slot.
+            if let Some(asset_id) = self.catalog_asset_in(slot) {
                 let tint = self.equipped_slots.get(&slot).map(|r| r.tint_srgb);
                 slots.push(ProjectEquippedSlot {
                     slot: slot_stable_name(slot).to_string(),
@@ -2082,7 +2185,7 @@ impl App {
         // Asset references = union of equipped slot asset IDs.
         let asset_references: Vec<String> = avatar::Slot::ALL
             .iter()
-            .filter_map(|slot| self.avatar.equipped(*slot).map(|id| id.to_string()))
+            .filter_map(|slot| self.catalog_asset_in(*slot).map(str::to_string))
             .collect();
 
         let mut proj = ProjectFileV1::new(name);
@@ -2099,6 +2202,24 @@ impl App {
             .map(|id| id.as_str().to_string())
             .collect();
         proj.avatar = avatar;
+        proj.model = match &self.model_source {
+            ModelSource::Placeholder => None,
+            ModelSource::Asset(id) => Some(ProjectModel::Asset {
+                asset_id: id.clone(),
+            }),
+            ModelSource::File(path) => Some(ProjectModel::File {
+                path: path.to_string_lossy().into_owned(),
+            }),
+            ModelSource::Generated => Some(ProjectModel::Generated {
+                indices: self.editable_mesh.indices.clone(),
+                label: self.static_label.clone(),
+            }),
+        };
+        let sculpted = self.model_source == ModelSource::Generated
+            || self.editable_mesh.positions != self.mesh_original_positions;
+        proj.mesh_edit = sculpted.then(|| ProjectMeshEdit {
+            positions: self.editable_mesh.positions.clone(),
+        });
         proj.skeleton = skeleton;
         proj.poses = poses;
         proj.clips = clips;
@@ -2106,6 +2227,12 @@ impl App {
         proj.export = export;
         proj.asset_references = asset_references;
         proj
+    }
+
+    fn catalog_asset_in(&self, slot: Slot) -> Option<&str> {
+        self.avatar
+            .equipped(slot)
+            .filter(|id| *id != CUSTOM_BODY_ID)
     }
 
     /// Compact JSON summary of the current project state for agent capture.
@@ -2124,6 +2251,12 @@ impl App {
             "poseCount": proj.poses.len(),
             "clipCount": proj.clips.len(),
             "assetReferences": proj.asset_references,
+            "model": proj.model.as_ref().map(|model| match model {
+                ProjectModel::Asset { .. } => "asset",
+                ProjectModel::File { .. } => "file",
+                ProjectModel::Generated { .. } => "generated",
+            }),
+            "meshEditVertexCount": proj.mesh_edit.as_ref().map(|edit| edit.positions.len()),
         }))
     }
 
@@ -2328,10 +2461,10 @@ impl App {
         self.static_material = Some(material);
         self.static_label = label;
         self.static_asset_id = None;
-        // Callers control `editable_mesh`: real static GLBs (e.g. duck) set it
-        // from their cpu data BEFORE calling this; `reset_to_cube` clears it
-        // afterwards. We don't touch it here.
-        self.mesh_edit_drag = None;
+        // Drop the previous model's geometry; callers that have a sculptable
+        // model call `set_mesh_geometry` afterwards.
+        self.set_mesh_geometry(Vec::new(), Vec::new(), Vec::new(), None);
+        self.model_source = ModelSource::Placeholder;
 
         // Drop avatar-mode state.
         self.equipped_slots.clear();
@@ -2413,7 +2546,7 @@ impl App {
             .unwrap_or_else(|| "custom body".to_string());
         let asset_id = meta
             .map(|m| m.id.clone())
-            .unwrap_or_else(|| "custom_body".to_string());
+            .unwrap_or_else(|| CUSTOM_BODY_ID.to_string());
         let body_type = meta
             .map(|m| m.id.clone())
             .unwrap_or_else(|| "custom".to_string());
@@ -2445,11 +2578,15 @@ impl App {
             .map(|clip| clip.duration)
             .unwrap_or(0.0);
 
-        self.editable_mesh
-            .set_geometry(loaded.cpu_positions, loaded.cpu_indices);
-        self.mesh_uvs = loaded.cpu_uvs;
-        self.mesh_texture = loaded.base_color_image.clone();
-        self.mesh_edit_drag = None;
+        self.set_mesh_geometry(
+            loaded.cpu_positions,
+            loaded.cpu_indices,
+            loaded.cpu_uvs,
+            loaded.base_color_image,
+        );
+        self.model_source = meta
+            .map(|m| ModelSource::Asset(m.id.clone()))
+            .unwrap_or_default();
         self.skeleton = loaded.skeleton;
         self.animation_clips = loaded.animation_clips;
         self.animation_player = has_animation.then(AnimationPlayer::new_autoplay);
@@ -2795,10 +2932,6 @@ impl App {
             "cube",
         );
         self.enter_static_mode(cube, mat, "cube (placeholder)".into());
-        // Placeholder cube isn't vertex-editable and has no texture to analyse.
-        self.editable_mesh = crate::mesh_edit::EditableMesh::default();
-        self.mesh_uvs = Vec::new();
-        self.mesh_texture = None;
     }
 
     fn handle_side_panel_action(&mut self, action: SidePanelAction) {
@@ -3197,43 +3330,32 @@ impl App {
                     warn!(error = %e, "project.new failed");
                 }
             }
-            SidePanelAction::OpenProject(path) if !path.is_empty() => {
-                let env = self.command(
-                    commands::CommandSource::Ui,
-                    commands::CommandPayload::ProjectOpen(commands::ProjectOpenPayload { path }),
-                );
-                if let Err(e) = self.execute_command(env) {
-                    warn!(error = %e, "project.open failed");
+            SidePanelAction::OpenProject(path) => {
+                // An empty path means "ask": the Open… button sends one.
+                let path = if path.is_empty() {
+                    project_dialog()
+                        .pick_file()
+                        .map(|p| p.to_string_lossy().into_owned())
+                } else {
+                    Some(path)
+                };
+                if let Some(path) = path {
+                    self.run_project_command(commands::CommandPayload::ProjectOpen(
+                        commands::ProjectOpenPayload { path },
+                    ));
                 }
-            }
-            SidePanelAction::OpenProject(_) => {
-                // Empty path = user dismissed the dialog; no-op.
             }
             SidePanelAction::SaveProject => {
-                let env = self.command(
-                    commands::CommandSource::Ui,
-                    commands::CommandPayload::ProjectSave(commands::ProjectSavePayload::default()),
-                );
-                if let Err(e) = self.execute_command(env) {
-                    // No project path set yet — prompt for save_as path.
-                    warn!(error = %e, "project.save failed (no path set)");
-                    self.toast_info("No project path — use Save As.", 4);
+                if self.current_project_path.is_some() {
+                    self.run_project_command(commands::CommandPayload::ProjectSave(
+                        commands::ProjectSavePayload::default(),
+                    ));
+                } else {
+                    self.save_project_as(String::new());
                 }
             }
-            SidePanelAction::SaveProjectAs(path) if !path.is_empty() => {
-                let env = self.command(
-                    commands::CommandSource::Ui,
-                    commands::CommandPayload::ProjectSaveAs(commands::ProjectSaveAsPayload {
-                        path,
-                    }),
-                );
-                if let Err(e) = self.execute_command(env) {
-                    warn!(error = %e, "project.save_as failed");
-                }
-            }
-            SidePanelAction::SaveProjectAs(_) => {
-                // Empty path = user dismissed the dialog; no-op.
-            }
+            SidePanelAction::SaveProjectAs(path) => self.save_project_as(path),
+            SidePanelAction::ExportGlb => self.export_glb_with_dialog(),
 
             // AI mesh generation actions.
             SidePanelAction::GenerateMeshFromModel(extra) => {
@@ -3254,13 +3376,6 @@ impl App {
             SidePanelAction::AiClearChat => {
                 self.ai_chat.clear();
                 self.clear_ai_proposal_state();
-            }
-            SidePanelAction::AiSetProvider(key) => {
-                self.ai_provider = match key.as_str() {
-                    "openai" => AiProvider::OpenAi,
-                    _ => AiProvider::Anthropic,
-                };
-                self.config.editor.ai_provider = key;
             }
             SidePanelAction::AiSetModel(model) => {
                 self.config.editor.ai_model = model;
@@ -3284,6 +3399,327 @@ impl App {
         }
     }
 
+    fn save_project_as(&mut self, path: String) {
+        let path = if path.is_empty() {
+            project_dialog()
+                .set_file_name("untitled.openstage.json")
+                .save_file()
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            Some(path)
+        };
+        if let Some(path) = path {
+            self.run_project_command(commands::CommandPayload::ProjectSaveAs(
+                commands::ProjectSaveAsPayload { path },
+            ));
+        }
+    }
+
+    fn run_project_command(&mut self, payload: commands::CommandPayload) {
+        let command = self.command(commands::CommandSource::Ui, payload);
+        if let Err(e) = self.execute_command(command) {
+            warn!(error = %e, "project command failed");
+            self.panel_status.last_error = Some(e.to_string());
+            self.toast_error(e.to_string(), 8);
+        }
+    }
+
+    fn write_project(&mut self, path: &Path) -> Result<(), CommandError> {
+        let mut proj = self.build_project_file();
+        // A model kept next to the project is stored relative, so the two can
+        // move together.
+        if let Some(ProjectModel::File { path: model }) = proj.model.as_mut() {
+            let absolute = std::env::current_dir()
+                .map(|dir| dir.join(path))
+                .unwrap_or_else(|_| path.to_path_buf());
+            if let Some(relative) = absolute
+                .parent()
+                .and_then(|dir| Path::new(model.as_str()).strip_prefix(dir).ok())
+            {
+                *model = relative.to_string_lossy().into_owned();
+            }
+        }
+        let json = proj
+            .to_json()
+            .map_err(|e| CommandError::Serialize(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CommandError::Validation(e.to_string()))?;
+        }
+        std::fs::write(path, json).map_err(|e| CommandError::Validation(e.to_string()))
+    }
+
+    fn remember_project(&mut self, path: &Path) {
+        let recent = &mut self.config.editor.recent_projects;
+        recent.retain(|p| p != path);
+        recent.insert(0, path.to_path_buf());
+        recent.truncate(10);
+    }
+
+    fn load_project_model(
+        &mut self,
+        proj: &ProjectFileV1,
+        project_path: &Path,
+    ) -> Result<(), CommandError> {
+        // Older files don't record the model, but a rigged body is in the slots.
+        let model = proj.model.clone().or_else(|| {
+            let body = slot_stable_name(Slot::Body);
+            proj.avatar
+                .slots
+                .iter()
+                .find(|s| s.slot == body)
+                .map(|s| ProjectModel::Asset {
+                    asset_id: s.asset_id.clone(),
+                })
+        });
+        let wanted = match model {
+            None => {
+                self.reset_to_cube();
+                return Ok(());
+            }
+            Some(ProjectModel::Generated { indices, label }) => {
+                let positions = proj
+                    .mesh_edit
+                    .as_ref()
+                    .map(|edit| edit.positions.as_slice())
+                    .unwrap_or_default();
+                if positions.is_empty() || indices.iter().any(|&i| i as usize >= positions.len()) {
+                    return Err(CommandError::Validation(
+                        "the project's generated mesh is incomplete".into(),
+                    ));
+                }
+                self.install_generated_mesh(positions, &indices, label);
+                return Ok(());
+            }
+            Some(ProjectModel::Asset { asset_id }) => ModelSource::Asset(asset_id),
+            Some(ProjectModel::File { path }) => {
+                let resolved = project_path
+                    .parent()
+                    .map(|dir| dir.join(&path))
+                    .unwrap_or_else(|| PathBuf::from(&path));
+                let resolved = std::env::current_dir()
+                    .map(|dir| dir.join(&resolved))
+                    .unwrap_or(resolved);
+                if !resolved.is_file() {
+                    return Err(CommandError::Validation(format!(
+                        "model file not found: {}",
+                        resolved.display()
+                    )));
+                }
+                ModelSource::File(resolved)
+            }
+        };
+
+        // Clear the marker first so a failed load is detectable even when the
+        // same model is already on screen.
+        let previous = std::mem::take(&mut self.model_source);
+        self.load_model(&wanted, &crate::mesh_edit::EditableMesh::default(), "");
+        if self.model_source != wanted {
+            self.model_source = previous;
+            let reason = self.panel_status.last_error.clone().unwrap_or_default();
+            return Err(CommandError::Validation(format!(
+                "could not load the project's model. {reason}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Restore everything on top of the loaded model. Returns what could not be
+    /// restored.
+    fn restore_project_state(&mut self, proj: &ProjectFileV1) -> Vec<String> {
+        let mut problems = Vec::new();
+
+        for equipped in &proj.avatar.slots {
+            let Some(slot) = Slot::ALL
+                .into_iter()
+                .find(|s| slot_stable_name(*s) == equipped.slot)
+            else {
+                problems.push(format!("unknown slot '{}'", equipped.slot));
+                continue;
+            };
+            if slot != Slot::Body {
+                self.load_asset_by_id(&equipped.asset_id);
+                if self.avatar.equipped(slot) != Some(equipped.asset_id.as_str()) {
+                    problems.push(format!("could not equip '{}'", equipped.asset_id));
+                    continue;
+                }
+            }
+            if let Some(tint) = equipped.tint_srgb {
+                self.restore_slot_color(slot, tint);
+            }
+        }
+
+        if let Some(edit) = &proj.mesh_edit {
+            if edit.positions.len() == self.editable_mesh.positions.len() {
+                self.editable_mesh.positions.clone_from(&edit.positions);
+                self.upload_editable_mesh_positions();
+            } else {
+                problems.push("the model file changed, so the saved sculpt was not applied".into());
+            }
+        }
+
+        self.current_character_id = None;
+        if !proj.avatar.character_name.is_empty() {
+            self.current_character_name = proj.avatar.character_name.clone();
+        }
+
+        self.bone_metadata = proj
+            .skeleton
+            .bone_metadata
+            .iter()
+            .map(|m| {
+                (
+                    m.bone_id.clone(),
+                    BoneRigMetadata {
+                        display_name: m.display_name.clone(),
+                        translation_locked: m.translation_locked,
+                        rotation_locked: m.rotation_locked,
+                        scale_locked: m.scale_locked,
+                        mirror_bone_id: m.mirror_bone_id.clone(),
+                    },
+                )
+            })
+            .collect();
+        self.attachment_points = proj
+            .skeleton
+            .attachment_points
+            .iter()
+            .map(|ap| {
+                (
+                    ap.id.clone(),
+                    AttachmentPointRuntime {
+                        id: ap.id.clone(),
+                        bone_id: ap.bone_id.clone(),
+                        name: ap.name.clone(),
+                        local_transform: scene::SceneTransform {
+                            translation: ap.local_translation,
+                            rotation: ap.local_rotation,
+                            scale: ap.local_scale,
+                        },
+                        compatible_slots: Slot::ALL
+                            .into_iter()
+                            .filter(|s| {
+                                ap.compatible_slots
+                                    .iter()
+                                    .any(|name| name == slot_stable_name(*s))
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        // New attachment ids must not collide with restored ones.
+        self.attachment_counter = self
+            .attachment_points
+            .keys()
+            .filter_map(|id| id.rsplit('_').next()?.parse().ok())
+            .max()
+            .unwrap_or(0);
+        self.object_overrides = proj
+            .object_overrides
+            .iter()
+            .map(|o| {
+                (
+                    o.object_id.clone(),
+                    ObjectRuntimeOverrides {
+                        visible: o.visible,
+                        locked: o.locked,
+                        translation: o.translation,
+                        rotation: o.rotation,
+                        scale: o.scale,
+                    },
+                )
+            })
+            .collect();
+
+        // Restore poses and clips (replace existing).
+        self.saved_poses = proj
+            .poses
+            .iter()
+            .map(|p| SavedPose {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                created_at: p.created_at.clone(),
+                bone_overrides: p
+                    .bone_overrides
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            BoneOverrideEntry {
+                                translation: v.translation,
+                                rotation: v.rotation,
+                                scale: v.scale,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.saved_clips = proj
+            .clips
+            .iter()
+            .map(|c| SavedClip {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                fps: c.fps,
+                duration_frames: c.duration_frames,
+                looping: c.looping,
+                tracks: c
+                    .tracks
+                    .iter()
+                    .map(|t| crate::clip_io::ClipTrack {
+                        bone_id: t.bone_id.clone(),
+                        keyframes: t
+                            .keyframes
+                            .iter()
+                            .map(|kf| crate::clip_io::ClipKeyframe {
+                                frame: kf.frame,
+                                translation: kf.translation,
+                                rotation: kf.rotation,
+                                scale: kf.scale,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.active_pose_id = proj.avatar.active_pose_id.clone();
+        self.active_clip_id = proj.avatar.active_clip_id.clone();
+
+        self.expression_blend_weight = proj.avatar.expression_blend_weight;
+        if let Err(e) = self.expression_apply_preset(&ExpressionApplyPresetPayload {
+            preset: proj.avatar.expression_preset.clone(),
+        }) {
+            problems.push(format!("expression: {e}"));
+        }
+        self.apply_face_expression(self.avatar.expression);
+        self.reblend_face_texture();
+
+        self.export_options.size = proj.export.export_size;
+        self.export_options.transparent_background = proj.export.export_transparent;
+
+        if let Ok(mode) = serde_json::from_value::<EditorMode>(proj.editor_mode.clone().into()) {
+            self.current_mode = mode;
+            self.config.editor.last_mode = mode;
+            self.panel_status.inspector_visible = ui::mode_layout(mode).show_inspector;
+        }
+
+        self.recompute_authored_playback_clip();
+        self.invalidate_pose_cache();
+        self.equipped_rows_dirty = true;
+        self.sync_scene_graph();
+        let mut selection = SceneSelection::default();
+        selection.set_objects(
+            proj.selection
+                .iter()
+                .filter_map(|id| SceneId::new(id.as_str()).ok())
+                .filter(|id| self.scene_graph.contains(id))
+                .collect::<Vec<_>>(),
+        );
+        self.apply_scene_selection(selection);
+        problems
+    }
+
     /// Build the Stage 33 structured live context for the AI system prompt.
     /// Best available name for the loaded asset (for character recognition).
     /// A statically-loaded body (e.g. the rubber duck) is the most specific
@@ -3291,6 +3727,11 @@ impl App {
     /// meaningful for a real avatar; in static mode it's the placeholder
     /// "Avatar", which would defeat character recognition.
     fn ai_loaded_asset_name(&self) -> String {
+        if let ModelSource::File(path) = &self.model_source {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                return stem.to_string();
+            }
+        }
         if let Some(id) = self.static_asset_id.as_deref() {
             self.catalog
                 .as_ref()
@@ -3684,7 +4125,7 @@ impl App {
 
         // Model: use config override or provider default.
         let model = if self.config.editor.ai_model.is_empty() {
-            self.ai_provider.default_model().to_string()
+            ai_chat::DEFAULT_MODEL.to_string()
         } else {
             self.config.editor.ai_model.clone()
         };
@@ -3693,7 +4134,6 @@ impl App {
         let result: ai_chat::PendingSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
         self.ai_chat.pending = Some(std::sync::Arc::clone(&result));
         ai_chat::send_request(
-            self.ai_provider,
             self.ai_api_key.clone(),
             model,
             self.ai_chat.messages.clone(),
@@ -3729,7 +4169,7 @@ impl App {
         }
 
         let model = if self.config.editor.ai_model.is_empty() {
-            self.ai_provider.default_model().to_string()
+            ai_chat::DEFAULT_MODEL.to_string()
         } else {
             self.config.editor.ai_model.clone()
         };
@@ -3747,7 +4187,6 @@ impl App {
         self.mesh_gen_loading = true;
         self.toast_info("Generating mesh from the loaded model…", 2);
         ai_chat::send_request(
-            self.ai_provider,
             self.ai_api_key.clone(),
             model,
             messages,
@@ -4245,11 +4684,7 @@ impl App {
             self.load_asset_by_id(asset_id);
         }
         for (slot, srgb) in &save.colors {
-            self.avatar.set_slot_color(*slot, *srgb);
-            if let Some(rt) = self.equipped_slots.get_mut(slot) {
-                rt.tint_srgb = *srgb;
-                apply_tint_to_material(&mut rt.material, *srgb);
-            }
+            self.restore_slot_color(*slot, *srgb);
         }
         self.avatar.expression = save.expression;
         self.panel_status.current_expression = save.expression;
@@ -4308,11 +4743,14 @@ impl App {
 
                         // Stage 36/37 — make the static body's vertices editable
                         // and retain UVs + texture for AI mesh-part recognition.
-                        self.editable_mesh
-                            .set_geometry(loaded.cpu_positions, loaded.cpu_indices);
-                        self.mesh_uvs = loaded.cpu_uvs;
-                        self.mesh_texture = loaded.base_color_image.clone();
                         self.enter_static_mode(loaded.mesh, material, meta.display_name.clone());
+                        self.set_mesh_geometry(
+                            loaded.cpu_positions,
+                            loaded.cpu_indices,
+                            loaded.cpu_uvs,
+                            loaded.base_color_image,
+                        );
+                        self.model_source = ModelSource::Asset(meta.id.clone());
                         self.static_asset_id = Some(meta.id.clone());
                         self.sync_scene_graph();
                     }
@@ -4354,14 +4792,26 @@ impl App {
     /// "Load custom GLBâ€¦" file-picker path. Anything we don't recognize as a
     /// rigged body goes into static mode.
     fn load_custom_glb(&mut self, path: &std::path::Path) {
-        match self.load_glb_resources(path, [1.0, 1.0, 1.0, 1.0]) {
+        // Absolute, so undo and saved projects can find the file again.
+        let path = std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf());
+        match self.load_glb_resources(&path, [1.0, 1.0, 1.0, 1.0]) {
             Ok((loaded, material, label)) => {
                 if loaded.skeleton.is_some() && loaded.is_skinned {
-                    // Treat as a custom body. No metadata â†’ use defaults.
+                    // Treat as a custom body. No metadata → use defaults.
                     self.install_body(loaded, material, None);
                 } else {
                     self.enter_static_mode(loaded.mesh, material, label);
+                    self.set_mesh_geometry(
+                        loaded.cpu_positions,
+                        loaded.cpu_indices,
+                        loaded.cpu_uvs,
+                        loaded.base_color_image,
+                    );
                 }
+                self.model_source = ModelSource::File(path);
+                self.sync_scene_graph();
             }
             Err(e) => {
                 warn!(file = %path.display(), error = %e, "custom GLB load failed");
@@ -4494,6 +4944,60 @@ impl App {
             anyhow::bail!("captured PNG was empty");
         }
         Ok(screenshot)
+    }
+
+    /// Write the loaded model, with any sculpting, to `destination`.
+    fn export_model_glb(&self, destination: &Path) -> Result<(), String> {
+        let source = match &self.model_source {
+            ModelSource::Asset(id) => self
+                .catalog
+                .as_ref()
+                .and_then(|c| c.find(id).ok().flatten())
+                .map(|meta| self.paths.assets_processed().join(meta.model))
+                .ok_or_else(|| format!("asset '{id}' is not in the catalog"))?,
+            ModelSource::File(path) => path.clone(),
+            ModelSource::Generated => {
+                return Err("AI-generated meshes can't be exported to GLB yet".into())
+            }
+            ModelSource::Placeholder => return Err("load a model first".into()),
+        };
+        let original = source.canonicalize().ok();
+        if original.is_some() && original == destination.canonicalize().ok() {
+            return Err("choose another name, so the original model is kept".into());
+        }
+        let bytes =
+            std::fs::read(&source).map_err(|e| format!("read {}: {e}", source.display()))?;
+        let patched = export::gltf::patch_glb_positions(&bytes, &self.editable_mesh.positions)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(destination, patched)
+            .map_err(|e| format!("write {}: {e}", destination.display()))
+    }
+
+    fn export_glb_with_dialog(&mut self) {
+        let directory = self.paths.exports_dir();
+        let _ = std::fs::create_dir_all(&directory);
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("glTF binary", &["glb"])
+            .set_title("Export model")
+            .set_file_name("model.glb");
+        if let Ok(absolute) = directory.canonicalize() {
+            dialog = dialog.set_directory(absolute);
+        }
+        let Some(destination) = dialog.save_file() else {
+            return;
+        };
+        match self.export_model_glb(&destination) {
+            Ok(()) => {
+                self.panel_status.last_export_label =
+                    Some(format!("Exported {}", destination.display()));
+                self.toast_success("Model exported.", 3);
+            }
+            Err(e) => {
+                warn!(error = %e, "GLB export failed");
+                self.panel_status.last_error = Some(format!("Export failed: {e}"));
+                self.toast_error(format!("Export failed: {e}"), 6);
+            }
+        }
     }
 
     fn export_current_png(&mut self, dir: impl AsRef<Path>) -> Result<PathBuf, String> {
@@ -4653,6 +5157,12 @@ impl App {
         let ai_proposal_path = out_dir.join("latest_ai_proposal.json");
         std::fs::write(&ai_proposal_path, self.ai_proposal_json()?)?;
         paths.push(ai_proposal_path);
+        if self.model_source != ModelSource::Placeholder {
+            let model_path = out_dir.join("latest_model.glb");
+            self.export_model_glb(&model_path)
+                .map_err(anyhow::Error::msg)?;
+            paths.push(model_path);
+        }
         let project_path_file = out_dir.join("latest_project.json");
         std::fs::write(&project_path_file, self.project_json()?)?;
         paths.push(project_path_file);
@@ -4942,7 +5452,6 @@ impl App {
             .collect();
         self.panel_status.ai_loading = self.ai_chat.is_loading;
         self.panel_status.ai_last_error = self.ai_chat.last_error.clone();
-        self.panel_status.ai_provider_label = self.ai_provider.label().to_string();
         self.panel_status.ai_model = self.config.editor.ai_model.clone();
         self.panel_status.ai_response_kind = self
             .ai_response
@@ -6806,50 +7315,12 @@ impl CommandRuntime for App {
     }
 
     fn mesh_generate(&mut self, payload: &MeshGeneratePayload) -> Result<(), CommandError> {
-        // Build a renderer mesh from the generated geometry and install it as a
-        // static, editable body (same path the duck takes).
-        let normals = crate::mesh_gen::compute_normals(&payload.positions, &payload.indices);
-        let vertices: Vec<Vertex> = payload
-            .positions
-            .iter()
-            .zip(&normals)
-            .map(|(p, n)| Vertex::new(*p, *n, [0.0, 0.0]))
-            .collect();
-
-        let (Some(renderer), Some(scene)) = (self.renderer.as_ref(), self.scene.as_ref()) else {
-            // Headless (tests): just update the editable mesh state.
-            self.editable_mesh
-                .set_geometry(payload.positions.clone(), payload.indices.clone());
-            return Ok(());
-        };
-        let mesh = Mesh::from_data(
-            &renderer.gpu.device,
-            "ai_generated",
-            &vertices,
-            &payload.indices,
-            false,
-        );
-        let material = scene.make_material(
-            &renderer.gpu.device,
-            &renderer.gpu.queue,
-            None,
-            [0.7, 0.7, 0.75, 1.0],
-            "ai_generated",
-        );
         let label = if payload.summary.is_empty() {
             "AI-generated mesh".to_string()
         } else {
             payload.summary.clone()
         };
-        // Set editable geometry first; enter_static_mode preserves it (the duck
-        // path relies on the same ordering).
-        self.editable_mesh
-            .set_geometry(payload.positions.clone(), payload.indices.clone());
-        self.mesh_uvs = vec![[0.0, 0.0]; payload.positions.len()];
-        self.mesh_texture = None;
-        self.enter_static_mode(mesh, material, label);
-        self.static_asset_id = None;
-        self.sync_scene_graph();
+        self.install_generated_mesh(&payload.positions, &payload.indices, label);
         Ok(())
     }
 
@@ -6911,11 +7382,7 @@ impl CommandRuntime for App {
         let path = self.current_project_path.clone().ok_or_else(|| {
             CommandError::Validation("no project path; use project.save_as first".into())
         })?;
-        let proj = self.build_project_file();
-        let json = proj
-            .to_json()
-            .map_err(|e| CommandError::Serialize(e.to_string()))?;
-        std::fs::write(&path, json).map_err(|e| CommandError::Validation(e.to_string()))?;
+        self.write_project(&path)?;
         info!(path = %path.display(), "project saved");
         self.toast_success("Project saved.", 3);
         Ok(())
@@ -6926,23 +7393,9 @@ impl CommandRuntime for App {
         payload: &commands::ProjectSaveAsPayload,
     ) -> Result<(), CommandError> {
         let path = PathBuf::from(&payload.path);
-        let proj = self.build_project_file();
-        let json = proj
-            .to_json()
-            .map_err(|e| CommandError::Serialize(e.to_string()))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| CommandError::Validation(e.to_string()))?;
-        }
-        std::fs::write(&path, json).map_err(|e| CommandError::Validation(e.to_string()))?;
+        self.write_project(&path)?;
         self.current_project_path = Some(path.clone());
-        // Record in recent projects.
-        let path_str = path.to_string_lossy().to_string();
-        self.config
-            .editor
-            .recent_projects
-            .retain(|p| p.to_string_lossy() != path_str);
-        self.config.editor.recent_projects.insert(0, path.clone());
-        self.config.editor.recent_projects.truncate(10);
+        self.remember_project(&path);
         info!(path = %path.display(), "project saved as");
         self.toast_success("Project saved.", 3);
         Ok(())
@@ -6956,112 +7409,24 @@ impl CommandRuntime for App {
         let proj = ProjectFileV1::from_json(&json)
             .map_err(|e| CommandError::Deserialize(e.to_string()))?;
 
-        // Apply non-GPU state.
-        self.current_character_name = proj.avatar.character_name.clone();
-        self.expression_blend_weight = proj.avatar.expression_blend_weight;
-        if let Ok(()) = self.expression_apply_preset(&ExpressionApplyPresetPayload {
-            preset: proj.avatar.expression_preset.clone(),
-        }) {
-            // expression applied successfully
-        }
-        self.active_pose_id = proj.avatar.active_pose_id.clone();
-        self.active_clip_id = proj.avatar.active_clip_id.clone();
-
-        // Restore bone metadata.
-        for bm in &proj.skeleton.bone_metadata {
-            let meta = self.bone_metadata.entry(bm.bone_id.clone()).or_default();
-            meta.display_name = bm.display_name.clone();
-            meta.translation_locked = bm.translation_locked;
-            meta.rotation_locked = bm.rotation_locked;
-            meta.scale_locked = bm.scale_locked;
-            meta.mirror_bone_id = bm.mirror_bone_id.clone();
-        }
-
-        // Restore poses and clips (replace existing).
-        self.saved_poses = proj
-            .poses
-            .iter()
-            .map(|p| SavedPose {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                created_at: p.created_at.clone(),
-                bone_overrides: p
-                    .bone_overrides
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            BoneOverrideEntry {
-                                translation: v.translation,
-                                rotation: v.rotation,
-                                scale: v.scale,
-                            },
-                        )
-                    })
-                    .collect(),
-            })
-            .collect();
-        self.saved_clips = proj
-            .clips
-            .iter()
-            .map(|c| SavedClip {
-                id: c.id.clone(),
-                name: c.name.clone(),
-                fps: c.fps,
-                duration_frames: c.duration_frames,
-                looping: c.looping,
-                tracks: c
-                    .tracks
-                    .iter()
-                    .map(|t| crate::clip_io::ClipTrack {
-                        bone_id: t.bone_id.clone(),
-                        keyframes: t
-                            .keyframes
-                            .iter()
-                            .map(|kf| crate::clip_io::ClipKeyframe {
-                                frame: kf.frame,
-                                translation: kf.translation,
-                                rotation: kf.rotation,
-                                scale: kf.scale,
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            })
-            .collect();
-
-        self.export_options.size = proj.export.export_size;
-        self.export_options.transparent_background = proj.export.export_transparent;
-
-        self.current_project_path = Some(path.clone());
-        // Update recent projects.
-        let path_str = path.to_string_lossy().to_string();
-        self.config
-            .editor
-            .recent_projects
-            .retain(|p| p.to_string_lossy() != path_str);
-        self.config.editor.recent_projects.insert(0, path.clone());
-        self.config.editor.recent_projects.truncate(10);
+        // Load the model first: if it can't be loaded, fail with the scene
+        // untouched rather than half-open the project.
+        self.load_project_model(&proj, &path)?;
+        let problems = self.restore_project_state(&proj);
+        self.remember_project(&path);
 
         info!(path = %path.display(), "project opened");
-        let missing = {
-            let known: Vec<String> = self
-                .catalog
-                .as_ref()
-                .and_then(|c| c.all().ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
-            project_format::validate_project(&proj, &known).missing_asset_ids
-        };
-        if missing.is_empty() {
+        if problems.is_empty() {
+            self.current_project_path = Some(path);
             self.toast_success("Project loaded.", 3);
         } else {
-            self.toast_info(
-                format!("Project loaded ({} missing assets).", missing.len()),
-                5,
-            );
+            // Forget the path so "Save" can't overwrite the file with less
+            // than it held.
+            self.current_project_path = None;
+            let message = format!("Project opened with problems: {}", problems.join("; "));
+            warn!("{message}");
+            self.panel_status.last_error = Some(message.clone());
+            self.toast_error(message, 8);
         }
         Ok(())
     }
@@ -7574,5 +7939,153 @@ mod tests {
         move_vertex_cmd(&mut app, 0, [5.0, 0.0, 0.0]);
         move_vertex_cmd(&mut app, 1, [0.0, 5.0, 0.0]);
         assert_eq!(app.mesh_edits_applied, 2);
+    }
+
+    fn temp_project_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "openstage_{name}_{}.openstage.json",
+            std::process::id()
+        ))
+    }
+
+    /// An app with two sculptable vertices, as if a model had just loaded.
+    fn app_with_two_vertices() -> App {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.set_mesh_geometry(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            vec![0, 1, 0],
+            Vec::new(),
+            None,
+        );
+        app
+    }
+
+    #[test]
+    fn project_file_stores_the_sculpt_only_once_edited() {
+        let mut app = app_with_two_vertices();
+        app.model_source = ModelSource::Asset("body_duck_001".into());
+
+        let clean = app.build_project_file();
+        assert_eq!(clean.mesh_edit, None);
+        assert_eq!(
+            clean.model,
+            Some(ProjectModel::Asset {
+                asset_id: "body_duck_001".into()
+            })
+        );
+
+        app.editable_mesh.move_vertex(1, [2.0, 0.0, 0.0]);
+        assert_eq!(
+            app.build_project_file().mesh_edit.unwrap().positions,
+            vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
+        );
+    }
+
+    #[test]
+    fn body_loaded_from_a_file_is_not_saved_as_a_catalog_slot() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.avatar.equip(Slot::Body, CUSTOM_BODY_ID);
+        app.model_source = ModelSource::File(PathBuf::from("hero.glb"));
+        let proj = app.build_project_file();
+        assert!(proj.avatar.slots.is_empty());
+        assert!(proj.asset_references.is_empty());
+        assert!(matches!(proj.model, Some(ProjectModel::File { .. })));
+    }
+
+    #[test]
+    fn project_open_restores_overrides_attachments_selection_and_mode() {
+        let mut app = App::new(StartupOptions::default()).unwrap();
+        app.object_overrides.insert(
+            "camera_main".into(),
+            ObjectRuntimeOverrides {
+                visible: Some(false),
+                ..Default::default()
+            },
+        );
+        app.attachment_points.insert(
+            "attach_007".into(),
+            AttachmentPointRuntime {
+                id: "attach_007".into(),
+                bone_id: "bone_head".into(),
+                name: "Hat".into(),
+                local_transform: scene::SceneTransform::default(),
+                compatible_slots: vec![Slot::Hair],
+            },
+        );
+        app.bone_metadata.insert(
+            "bone_head".into(),
+            BoneRigMetadata {
+                rotation_locked: true,
+                ..Default::default()
+            },
+        );
+        app.sync_scene_graph();
+        app.scene_selection
+            .set_objects([SceneId::new("camera_main").unwrap()]);
+        app.current_mode = EditorMode::MeshEdit;
+
+        let path = temp_project_path("restore");
+        app.project_save_as(&commands::ProjectSaveAsPayload {
+            path: path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+        let mut reopened = App::new(StartupOptions::default()).unwrap();
+        reopened
+            .project_open(&commands::ProjectOpenPayload {
+                path: path.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reopened.object_overrides, app.object_overrides);
+        assert_eq!(reopened.attachment_points, app.attachment_points);
+        assert_eq!(reopened.bone_metadata, app.bone_metadata);
+        assert_eq!(
+            reopened.scene_selection.selected_objects,
+            vec![SceneId::new("camera_main").unwrap()]
+        );
+        assert_eq!(reopened.current_mode, EditorMode::MeshEdit);
+        assert_eq!(reopened.next_attachment_id(), "attach_008");
+    }
+
+    #[test]
+    fn project_open_with_a_missing_model_changes_nothing() {
+        let path = temp_project_path("missing_model");
+        let mut proj = ProjectFileV1::new("Broken");
+        proj.model = Some(ProjectModel::File {
+            path: "no_such_model.glb".into(),
+        });
+        std::fs::write(&path, proj.to_json().unwrap()).unwrap();
+
+        let mut app = app_with_two_vertices();
+        app.current_character_name = "Keep me".into();
+        let err = app
+            .project_open(&commands::ProjectOpenPayload {
+                path: path.to_string_lossy().into_owned(),
+            })
+            .unwrap_err();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(err.to_string().contains("model file not found"), "{err}");
+        assert_eq!(app.current_character_name, "Keep me");
+        assert_eq!(app.editable_mesh.positions.len(), 2);
+        assert_eq!(app.current_project_path, None);
+    }
+
+    #[test]
+    fn undo_keeps_the_loaded_model_and_only_restores_vertices() {
+        let mut app = app_with_two_vertices();
+        app.model_source = ModelSource::File(PathBuf::from("mine.glb"));
+        move_vertex_cmd(&mut app, 0, [9.0, 9.0, 9.0]);
+        let undo = app.command(CommandSource::Test, CommandPayload::HistoryUndo);
+        app.execute_command(undo).unwrap();
+
+        assert_eq!(
+            app.model_source,
+            ModelSource::File(PathBuf::from("mine.glb"))
+        );
+        assert_eq!(app.editable_mesh.positions[0], [0.0, 0.0, 0.0]);
+        assert_eq!(app.build_project_file().mesh_edit, None);
     }
 }

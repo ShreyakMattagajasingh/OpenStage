@@ -30,6 +30,14 @@ pub struct ProjectFileV1 {
 
     pub avatar: ProjectAvatarState,
 
+    /// The model on screen. Absent in older files and for the placeholder cube.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ProjectModel>,
+
+    /// Sculpted vertex positions. Absent when the model is unedited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_edit: Option<ProjectMeshEdit>,
+
     #[serde(default)]
     pub skeleton: ProjectSkeletonState,
 
@@ -72,6 +80,8 @@ impl ProjectFileV1 {
             editor_mode: "character".to_string(),
             selection: Vec::new(),
             avatar: ProjectAvatarState::default(),
+            model: None,
+            mesh_edit: None,
             skeleton: ProjectSkeletonState::default(),
             poses: Vec::new(),
             clips: Vec::new(),
@@ -107,6 +117,29 @@ pub struct ProjectAvatarState {
     pub active_clip_id: Option<String>,
     #[serde(default)]
     pub slots: Vec<ProjectEquippedSlot>,
+}
+
+/// Where the loaded model came from, so it can be loaded again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ProjectModel {
+    /// A catalog asset.
+    Asset { asset_id: String },
+    /// A GLB the user picked. Relative paths are relative to the project file.
+    File { path: String },
+    /// An AI-generated mesh with no source file; its vertices are in `meshEdit`.
+    Generated { indices: Vec<u32>, label: String },
+}
+
+/// Edited vertex positions, in the model loader's vertex order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMeshEdit {
+    pub positions: Vec<[f32; 3]>,
 }
 
 fn default_expression() -> String {
@@ -486,6 +519,38 @@ mod tests {
         assert!(json.contains("\"projectName\": \"Test Project\""));
         assert!(json.contains("\"expressionPreset\": \"happy\""));
         assert!(json.contains("body_phase4_rig_001"));
+    }
+
+    #[test]
+    fn model_and_mesh_edit_round_trip_json() {
+        for model in [
+            ProjectModel::Asset {
+                asset_id: "body_duck_001".to_string(),
+            },
+            ProjectModel::File {
+                path: "models/duck.glb".to_string(),
+            },
+            ProjectModel::Generated {
+                indices: vec![0, 1, 2],
+                label: "Duck".to_string(),
+            },
+        ] {
+            let mut original = sample_project();
+            original.model = Some(model);
+            original.mesh_edit = Some(ProjectMeshEdit {
+                positions: vec![[0.1, -2.5, 3.25]],
+            });
+            let loaded = ProjectFileV1::from_json(&original.to_json().unwrap()).unwrap();
+            assert_eq!(original, loaded);
+        }
+    }
+
+    #[test]
+    fn older_project_without_model_still_loads() {
+        let json = r#"{"projectVersion":1,"projectName":"Old","createdAt":"","modifiedAt":"","avatar":{}}"#;
+        let loaded = ProjectFileV1::from_json(json).unwrap();
+        assert!(loaded.model.is_none());
+        assert!(loaded.mesh_edit.is_none());
     }
 
     #[test]

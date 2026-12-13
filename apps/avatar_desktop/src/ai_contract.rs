@@ -512,7 +512,7 @@ pub struct LiveContext {
 /// Build the complete structured system prompt from `ctx`.
 ///
 /// Called once per `handle_ai_send`; the result is the `system` field
-/// sent to the Anthropic or OpenAI API.
+/// sent to the OpenAI API.
 pub fn build_system_prompt(ctx: &LiveContext) -> String {
     let mut out = String::with_capacity(3000);
 

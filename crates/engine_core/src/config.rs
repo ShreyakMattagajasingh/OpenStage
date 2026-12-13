@@ -44,16 +44,9 @@ pub struct EditorConfig {
     /// Stage 30: recently opened project paths (most-recent first, capped at 10).
     #[serde(default)]
     pub recent_projects: Vec<PathBuf>,
-    /// Stage 31: AI provider ("anthropic" | "openai").
-    #[serde(default = "default_ai_provider")]
-    pub ai_provider: String,
-    /// Stage 31: model name override (empty = use provider default).
+    /// Stage 31: model name override (empty = use the default).
     #[serde(default)]
     pub ai_model: String,
-}
-
-fn default_ai_provider() -> String {
-    "anthropic".to_string()
 }
 
 impl Default for Config {
@@ -81,7 +74,6 @@ impl Default for Config {
             editor: EditorConfig {
                 last_mode: EditorMode::Character,
                 recent_projects: Vec::new(),
-                ai_provider: default_ai_provider(),
                 ai_model: String::new(),
             },
         }
@@ -135,7 +127,6 @@ impl Config {
                             editor: EditorConfig {
                                 last_mode: EditorMode::Character,
                                 recent_projects: Vec::new(),
-                                ai_provider: default_ai_provider(),
                                 ai_model: String::new(),
                             },
                         }
@@ -196,7 +187,6 @@ mod tests {
             editor: EditorConfig {
                 last_mode: EditorMode::Material,
                 recent_projects: Vec::new(),
-                ai_provider: default_ai_provider(),
                 ai_model: String::new(),
             },
             ..Config::default()

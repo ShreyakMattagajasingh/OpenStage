@@ -173,6 +173,8 @@ const OBJECT_SECTIONS: &[LeftSection] = &[
 
 const MESH_EDIT_SECTIONS: &[LeftSection] = &[
     LeftSection::MeshEditPanel,
+    LeftSection::ProjectPanel,
+    LeftSection::Export,
     LeftSection::Model,
     LeftSection::Diagnostics,
 ];

@@ -1,6 +1,39 @@
 # Avatar Studio Handover / Progress Check
 
-Last updated: 2026-06-11
+Last updated: 2026-12-13
+
+## Fixes before the import-any-model work (2026-12-13)
+
+**Sculpting now persists.**
+- Project files gained `model` (catalog asset, GLB file path, or generated
+  mesh) and `meshEdit` (vertex positions, only when edited). Older files load.
+- "Export model (GLB)" patches vertex positions into the original file
+  (`crates/export/src/gltf.rs`), keeping materials, skeleton and animations.
+  Normals are not recomputed; AI-generated meshes can't be exported.
+- The Open… and Save As… buttons did nothing; they now open file dialogs.
+- Mesh Edit mode shows the Project and Export sections.
+
+**Custom GLBs are sculptable**, and undo no longer swaps a file-loaded model
+for the placeholder cube (`ModelSource` is part of every snapshot).
+
+**Project open restores the whole scene**: model, wearables and tints, sculpt,
+bone metadata, attachment points, object overrides, selection and mode. A
+missing model fails the open without changing the scene. Other problems clear
+the project path so Save can't overwrite the file.
+
+**Claude API-key option removed.** OpenAI only. Note `gpt-4o` shuts down on
+2027-01-14.
+
+**Test:** `crates/qa/tests/project_persistence.rs` drives the real app.
+
+**Known limits found on the way**
+- The loader rejects GLBs without normals (e.g. the bundled `man.glb`) and
+  ignores node transforms.
+- Project files store a custom model's path, not a copy of it.
+
+**Sign-in research:** ChatGPT plan sign-in is officially open to open-source
+and locally run apps (developers.openai.com/siwc). Anthropic does not allow
+third-party apps to offer Claude.ai login.
 
 ## Stage 38 shipped — AI Part Sculpting (`mesh.sculpt_region`) (Claude Fable, 2026-06-11)
 

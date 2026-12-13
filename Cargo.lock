@@ -1240,6 +1240,7 @@ name = "export"
 version = "0.1.0"
 dependencies = [
  "image",
+ "serde_json",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -2801,6 +2802,7 @@ dependencies = [
  "avatar",
  "engine_core",
  "glam",
+ "gltf",
  "image",
  "renderer",
  "serde_json",
