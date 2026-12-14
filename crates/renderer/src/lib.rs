@@ -27,7 +27,7 @@ pub mod timer;
 
 pub use camera::OrbitCamera;
 pub use debug_lines::DebugLineRenderer;
-pub use gltf_loader::{load_glb, LoadedGlb};
+pub use gltf_loader::{load_glb, parse_glb, LoadedGlb, ParsedGlb};
 pub use light::Light;
 pub use material::Material;
 pub use mesh::{Aabb, Mesh, Vertex};

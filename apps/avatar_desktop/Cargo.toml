@@ -30,6 +30,7 @@ avatar      = { workspace = true }
 export      = { workspace = true }
 commands    = { workspace = true }
 scene       = { workspace = true }
+chatgpt     = { workspace = true }
 
 winit              = { workspace = true }
 wgpu               = { workspace = true }
@@ -46,5 +47,3 @@ serde              = { workspace = true }
 serde_json         = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
-ureq               = "2"
-dotenvy            = "0.15"

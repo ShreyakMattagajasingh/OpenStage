@@ -2,6 +2,96 @@
 
 Last updated: 2026-12-13
 
+## UI redesign: top bar, assistant side panel, fixed icons (2026-12-13)
+
+Layout only; every `SidePanelAction` and its handling is unchanged. The app
+calls `ui::draw_editor` (`crates/ui/src/shell.rs`) once per frame and draws
+the 3D scene in the returned `EditorFrame::viewport` (`viewport_pixels` in
+`app.rs`); the old fixed-width viewport carve is gone, so panels can resize.
+
+- **Icons**: the bundled Inter had 745 glyphs in the private-use area that
+  shadowed Phosphor ("ā Undo"). `crates/ui/fonts/Inter-Regular.ttf` now has
+  its PUA cmap entries removed and Phosphor sits right after Inter
+  (`fonts.rs`, with tests that Inter maps no icon codepoint).
+- **Top bar**: brand, mode tabs Character / Mesh Edit / Animation / AI plus a
+  "More" menu (Customize, Object, Rig, Pose, Expression, Material, Asset,
+  Export; `EditorMode::PRIMARY`), then Open GLB, Undo/Redo, project menu
+  (New / Open / Save as / Recent / Export history as script), Save, Export
+  menu (GLB / PNG / GIF / Export settings), Assistant toggle. Labels drop
+  below ~1000 pt wide.
+- **Right panel** (resizable, closable): Assistant tab (account card with
+  "Continue with ChatGPT", model picker, chat bubbles, applied notice,
+  proposal card, multi-line composer, suggestion chips that only fill the
+  input) and Inspector tab (tool, axis, outliner, details). AI mode opens the
+  Assistant; Object/Rig/Pose open the Inspector. The ChatGPT store is now
+  opened when the assistant panel is visible in the interactive app (not in
+  agent/script runs).
+- **Left panel** (`left_panel.rs`, resizable 236–420 pt): the mode's sections
+  in list order as collapsible cards. New `LeftSection::PartClips` ("Part
+  animations", split from Parts). Parts + Part animations are now also in
+  Character and Object modes, Part animations first in Animation mode. The
+  Undo/Redo/Load GLB buttons moved to the top bar (Model keeps Open GLB /
+  Reset as icons); the "Attention" error box moved to the status bar.
+- **Status bar**: project file, model, "playing", last error, last
+  export/save. Viewport overlay: mouse hints, "Playing: …", "Selected part: …".
+- Theme: 11/13 pt text, 26 pt controls, 30 pt rows (`theme::size`, `text`).
+  `AVATAR_STUDIO_UI_ZOOM` (0.5–3) sets an initial UI zoom (egui's Ctrl+/-
+  still work). A test guards against panels creeping wider frame by frame.
+
+## Helicopter: AI part fix + part animation, ChatGPT sign-in (2026-12-13)
+
+**Sign in with ChatGPT replaces the API key** (chat and mesh generation).
+`crates/chatgpt` is used from `apps/avatar_desktop/src/app_ai.rs`: the store
+opens lazily under `user_data/chatgpt` when the AI panel shows; sign-in,
+model listing, sign-out and requests run on worker threads; sign-in can be
+cancelled. "Continue with ChatGPT" button, account + model picker (from
+`list_models`, saved choice kept if still listed), "Using ChatGPT plan" +
+"Manage usage" by the composer, one-time plan notice
+(`editor.chatgpt_plan_notice_shown`). No inference without plan usage. The
+API-key field, `OPENAI_API_KEY`/`.env` loading, `dotenvy` and the app's `ureq`
+are gone (`.env` / `.env.example` are now unused).
+
+**Part commands** (`crates/commands/src/parts.rs`): `part.place {part,
+center?, rotationDegrees?, scale?}` (rotate/scale about the part's current
+bbox centre, then move the centre to `center`; edits vertices AND normals),
+`part.reset {part?}`, `animation.create_part_clip {name, durationSeconds,
+looping, tracks}` (id `part_clip_<snake>`; starts playing),
+`animation.delete_part_clip {clipId}`. All snapshot-undoable. Dry-run batches
+use `BatchContext`, so a step that deletes/re-creates a clip made earlier in
+the same proposal is judged correctly. `CommandRouter::execute_group` runs a
+proposal as ONE undo step, all or nothing (`UndoRecord::group` keeps the
+steps scriptable).
+
+**App** (`app_parts.rs`): `EditableMesh` now tracks normals and per-part
+placements; projects store `meshEdit.normals`, `meshEdit.partPlacements` and
+`partClips`; GLB export writes edited normals and the part clips as glTF
+animations (30 fps). Clips play in the viewport (skin palette on the static
+instance); vertex picking/dots are off while a clip plays. Static models are
+framed by their bounds on load and in PNG export (avatars unchanged; goldens
+pass). Parts panel (list, centre/rotation/scale + Apply, reset) and part
+animation list (play/stop/delete) in AI and Mesh Edit modes; Export section
+added to AI mode.
+
+**AI**: the prompt lists each part's centre/size, the model bounds, axis
+convention (+Y up, front judged from pictures), existing clips, exact JSON
+schemas of the new commands, and rotor/flying/forward guidance; four labelled
+512 px renders (front +Z, side +X, top, three-quarter) framing the whole model
+are attached. `part.reset` is never offered and is rejected in AI proposals.
+Replies whose steps are all undoable edits and pass dry-run are applied at
+once as one undo step, with a notice + Undo in the chat; others keep Apply.
+
+**CLI**: `--export-glb <path>` and `--capture-views <dir>` run after
+`--script` (renders: AI views at rest + frames of the playing part clip).
+
+**Tests**: commands router/parts tests, app tests that feed AI reply text
+through the real parser + auto-apply, persistence round trip, and
+`crates/qa/tests/helicopter_parts.rs` (real app: knock, save, reopen, fix,
+two clips, save, reopen, exported GLB animations, render checks).
+
+**Not verified**: a real ChatGPT sign-in and a real model reply (no network
+used); the skeleton-clip commands (`animation.create_clip` then
+`insert_keyframe`) still dry-run each step against the current state.
+
 ## Fixes before the import-any-model work (2026-12-13)
 
 **Sculpting now persists.**

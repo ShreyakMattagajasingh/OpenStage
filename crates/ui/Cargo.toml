@@ -17,3 +17,7 @@ serde   = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 glam    = { workspace = true }
+
+[dev-dependencies]
+# Font cmap checks in fonts.rs tests (already in the tree via epaint).
+ab_glyph = "0.2"

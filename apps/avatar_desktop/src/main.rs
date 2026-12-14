@@ -17,7 +17,6 @@ use crate::app::{App, StartupOptions};
 
 fn main() -> anyhow::Result<()> {
     init_logging();
-    load_dotenv();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         cwd = ?std::env::current_dir().ok(),
@@ -73,6 +72,18 @@ where
                 };
                 options.project_validate_path = Some(path);
             }
+            "--export-glb" => {
+                let Some(path) = iter.next() else {
+                    anyhow::bail!("--export-glb requires a path argument");
+                };
+                options.export_glb_path = Some(path);
+            }
+            "--capture-views" => {
+                let Some(path) = iter.next() else {
+                    anyhow::bail!("--capture-views requires a directory argument");
+                };
+                options.capture_views_dir = Some(path);
+            }
             "--perf-frames" => {
                 let Some(value) = iter.next() else {
                     anyhow::bail!("--perf-frames requires a positive integer");
@@ -87,48 +98,6 @@ where
         }
     }
     Ok(options)
-}
-
-/// Load AI provider keys from a `.env` file so the user doesn't paste them into
-/// the UI each session. Searches, in order: the current working directory
-/// (covers `cargo run` from `avatar-studio/`), then the directory containing the
-/// executable and its parent (covers the desktop shortcut, whose working dir is
-/// the repo root). The first `.env` found wins; missing files are not an error.
-///
-/// Non-empty values in `.env` take precedence over pre-existing process/system
-/// environment variables, so the file is authoritative when the user fills it
-/// in. Blank entries are ignored, leaving any system-level key (e.g. a user
-/// `OPENAI_API_KEY`) intact as a fallback.
-fn load_dotenv() {
-    let cwd_env = std::env::current_dir().ok().map(|d| d.join(".env"));
-    let exe_candidates = std::env::current_exe().ok().into_iter().flat_map(|exe| {
-        let p = exe.parent().map(|d| d.join(".env"));
-        let pp = exe
-            .parent()
-            .and_then(|d| d.parent())
-            .map(|d| d.join(".env"));
-        p.into_iter().chain(pp)
-    });
-
-    for candidate in cwd_env.into_iter().chain(exe_candidates) {
-        if !candidate.is_file() {
-            continue;
-        }
-        let Ok(entries) = dotenvy::from_path_iter(&candidate) else {
-            continue;
-        };
-        let mut applied = 0usize;
-        for (key, value) in entries.flatten() {
-            // Only non-empty values override; blank lines leave system env alone.
-            if !value.trim().is_empty() {
-                std::env::set_var(&key, &value);
-                applied += 1;
-            }
-        }
-        tracing::info!(path = %candidate.display(), keys = applied, "loaded .env");
-        return;
-    }
-    tracing::debug!("no .env file found; relying on system env / UI for AI keys");
 }
 
 fn parse_perf_frames(value: &str) -> anyhow::Result<usize> {
@@ -192,6 +161,22 @@ mod tests {
         assert!(!opts.vsync);
         let opts = parse_args(Vec::<String>::new()).unwrap();
         assert!(opts.vsync, "default is vsync on");
+    }
+
+    #[test]
+    fn parses_output_flags() {
+        let opts = parse_args([
+            "--script",
+            "s.json",
+            "--export-glb",
+            "out.glb",
+            "--capture-views",
+            "views",
+        ])
+        .unwrap();
+        assert_eq!(opts.export_glb_path.as_deref(), Some("out.glb"));
+        assert_eq!(opts.capture_views_dir.as_deref(), Some("views"));
+        assert!(parse_args(["--export-glb"]).is_err());
     }
 
     #[test]

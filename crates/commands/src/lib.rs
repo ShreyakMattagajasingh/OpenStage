@@ -5,6 +5,7 @@ mod context;
 pub mod dry_run;
 mod error;
 mod history;
+pub mod parts;
 mod router;
 pub mod script;
 mod validation;
@@ -25,9 +26,13 @@ pub use command::{
     TransformSetRotationPayload, TransformSetScalePayload, TransformSetTranslationPayload,
 };
 pub use context::CommandRuntime;
-pub use dry_run::{DryRunBatchReport, DryRunReport, PredictedChange};
+pub use dry_run::{BatchContext, DryRunBatchReport, DryRunReport, PredictedChange};
 pub use error::CommandError;
 pub use history::{CommandHistory, UndoRecord};
+pub use parts::{
+    part_clip_id, AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartPlacePayload,
+    PartResetPayload,
+};
 pub use router::CommandRouter;
 pub use script::{
     CommandScript, HistoryExportOptions, ScriptRunReport, ScriptStep, ScriptStepResult,

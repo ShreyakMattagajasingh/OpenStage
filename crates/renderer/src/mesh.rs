@@ -113,6 +113,10 @@ pub struct Mesh {
     pub ibuf: wgpu::Buffer,
     pub index_count: u32,
     pub is_skinned: bool,
+    /// Static model whose vertices carry rigid-part palette slots
+    /// (`joints = [part + 1, 0, 0, 0]`). When a skinning palette is supplied
+    /// with such a mesh, the scene renderer skins it so parts can move.
+    pub rigid_parts: bool,
     /// Local-space bounding box. Used by callers to fit/center the mesh into
     /// the scene without baking a normalization transform into the geometry.
     pub bbox: Aabb,
@@ -146,6 +150,7 @@ impl Mesh {
             ibuf,
             index_count: indices.len() as u32,
             is_skinned,
+            rigid_parts: false,
             bbox,
             cpu_vertices: vertices.to_vec(),
         }
@@ -157,6 +162,28 @@ impl Mesh {
     pub fn update_positions(&mut self, queue: &wgpu::Queue, positions: &[[f32; 3]]) -> bool {
         if !patch_positions(&mut self.cpu_vertices, positions) {
             return false;
+        }
+        queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.cpu_vertices));
+        self.bbox = Aabb::from_vertices(&self.cpu_vertices);
+        true
+    }
+
+    /// Like [`update_positions`](Self::update_positions), also replacing the
+    /// normals (one per vertex; returns `false` on a length mismatch).
+    pub fn update_positions_and_normals(
+        &mut self,
+        queue: &wgpu::Queue,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> bool {
+        if normals.len() != self.cpu_vertices.len() {
+            return false;
+        }
+        if !patch_positions(&mut self.cpu_vertices, positions) {
+            return false;
+        }
+        for (v, n) in self.cpu_vertices.iter_mut().zip(normals) {
+            v.normal = *n;
         }
         queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.cpu_vertices));
         self.bbox = Aabb::from_vertices(&self.cpu_vertices);

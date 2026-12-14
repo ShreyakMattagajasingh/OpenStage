@@ -1,27 +1,28 @@
-//! Top-level layout for the editor screen.
+//! Editor screen data types (actions, status) and the Inspector.
+//!
+//! The screen itself is assembled in [`crate::shell::draw_editor`]: top bar,
+//! left panel ([`crate::left_panel`]), right panel (assistant + inspector)
+//! and status bar around the 3D viewport.
 
-use std::path::Path;
-
-use assets::{AssetCategory, AssetMeta};
+use assets::AssetCategory;
 use avatar::{Expression, Slot};
-use egui::{Color32, Context, RichText};
+use egui::{Color32, RichText};
 use glam::{EulerRot, Quat};
 
 use crate::{
-    components, icons, mode_layout, theme, AxisConstraint, ClipGalleryRow, EditorMode, EditorTool,
-    ExpressionPresetRow, LeftSection, PoseGalleryRow, SkeletonTreeNode, TimelineTrack,
+    components, icons, theme, AxisConstraint, ClipGalleryRow, EditorMode, EditorTool,
+    ExpressionPresetRow, PoseGalleryRow, SkeletonTreeNode, TimelineTrack,
 };
 
-/// Logical-pixel width of the left side panel. Shared so the app can offset
-/// the 3D scene viewport by the same amount.
-pub const SIDE_PANEL_WIDTH: f32 = 232.0;
+/// Default logical width of the left panel (it is resizable; the app reads
+/// the real viewport rect from [`crate::shell::EditorFrame`]).
+pub const SIDE_PANEL_WIDTH: f32 = theme::size::LEFT_PANEL_DEFAULT;
 
-/// Logical-pixel width of the right-side Inspector panel (Stage 20).
-pub const INSPECTOR_PANEL_WIDTH: f32 = 280.0;
-pub const MODE_BAR_HEIGHT: f32 = 32.0;
+/// Default logical width of the right panel (assistant + inspector).
+pub const INSPECTOR_PANEL_WIDTH: f32 = theme::size::RIGHT_PANEL_DEFAULT;
+pub const MODE_BAR_HEIGHT: f32 = theme::size::TOP_BAR;
 
-/// Total horizontal space reserved by both side panels. Used by the
-/// viewport-carve math so the 3D scene sits between them.
+/// Default horizontal space taken by both side panels.
 pub const RESERVED_PANEL_WIDTH: f32 = SIDE_PANEL_WIDTH + INSPECTOR_PANEL_WIDTH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,13 +56,13 @@ impl EditorCategory {
         }
     }
 
-    fn icon(self) -> &'static str {
+    pub(crate) fn icon(self) -> &'static str {
         match self {
             Self::Character => icons::USER_CIRCLE,
             Self::Hair => icons::PALETTE,
             Self::Outfit => icons::SHIRT,
             Self::Accessories => icons::SNEAKER,
-            Self::Animations => icons::SLIDERS,
+            Self::Animations => icons::FILM,
             Self::Export => icons::FILE_ARROW_DOWN,
         }
     }
@@ -109,6 +110,33 @@ pub struct AssetSearchDisplayRow {
 pub struct AiProposalCommandRow {
     pub command_name: String,
     pub comment: String,
+}
+
+/// One rigid part of the loaded model, for the Parts panel (model space).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartRow {
+    pub name: String,
+    pub center: [f32; 3],
+    pub size: [f32; 3],
+    /// Rotation relative to the file, `[x, y, z]` degrees (`Ry * Rx * Rz`).
+    pub rotation_degrees: [f32; 3],
+    /// Uniform scale relative to the file.
+    pub scale: f32,
+    /// Moved away from where the file has it.
+    pub moved: bool,
+    /// False for skinned parts.
+    pub movable: bool,
+}
+
+/// One part animation clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartClipRow {
+    pub id: String,
+    pub name: String,
+    pub duration_seconds: f32,
+    pub looping: bool,
+    pub track_count: usize,
+    pub playing: bool,
 }
 
 /// One row in the "Equipped" panel.
@@ -291,8 +319,31 @@ pub enum SidePanelAction {
     AiClearChat,
     /// Stage 31: user changed the model override string.
     AiSetModel(String),
-    /// Stage 31: user typed/pasted an API key (not stored to disk).
-    AiSetApiKey(String),
+    /// "Continue with ChatGPT": start the browser sign-in.
+    AiSignIn,
+    /// Cancel a sign-in that is waiting for the browser.
+    AiCancelSignIn,
+    AiSignOut,
+    /// Open ChatGPT's usage settings in the browser.
+    AiOpenManageUsage,
+    /// Dismiss the one-time "You're using your ChatGPT plan" notice.
+    AiDismissPlanNotice,
+    /// Parts panel: select a part (None = clear).
+    SelectPart(Option<String>),
+    /// Parts panel: place a part. `rotation_degrees` and `scale` are the
+    /// wanted values relative to the file (the app turns them into a
+    /// `part.place` delta); `center` is the wanted model-space centre.
+    PlacePart {
+        part: String,
+        center: Option<[f32; 3]>,
+        rotation_degrees: Option<[f32; 3]>,
+        scale: Option<f32>,
+    },
+    /// Put a part (None = every part) back where the file has it.
+    ResetPart(Option<String>),
+    PlayPartClip(String),
+    StopPartClip,
+    DeletePartClip(String),
     /// Stage 32: rerun dry-run for the current AI proposal.
     AiDryRunProposal,
     /// Stage 32: apply the current AI proposal through the command stack.
@@ -428,6 +479,34 @@ pub struct SidePanelStatus {
     pub mesh_gen_refine_text: String,
     /// Proportional sculpt brush radius (0..1 fraction of model size).
     pub mesh_edit_brush_frac: f32,
+    /// ChatGPT sign-in is usable (the credential store opened).
+    pub chatgpt_available: bool,
+    pub chatgpt_signed_in: bool,
+    /// Signed in with plan usage granted (inference allowed).
+    pub chatgpt_plan_usage: bool,
+    pub chatgpt_account_label: String,
+    /// A browser sign-in is in progress.
+    pub chatgpt_signing_in: bool,
+    /// Last sign-in / account message to show.
+    pub chatgpt_status: Option<String>,
+    /// Models the account may use: `(slug, display name)`.
+    pub ai_models: Vec<(String, String)>,
+    pub ai_models_loading: bool,
+    /// Show the one-time "You're using your ChatGPT plan" notice.
+    pub ai_plan_notice: bool,
+    /// What the assistant just applied (auto fix), shown under the chat.
+    pub ai_notice: Option<String>,
+    /// The applied edit is the newest undo step.
+    pub ai_notice_can_undo: bool,
+    /// The current proposal has been applied already.
+    pub ai_proposal_applied: bool,
+    /// Rigid parts of the loaded model.
+    pub parts: Vec<PartRow>,
+    pub selected_part: Option<String>,
+    /// Part animation clips.
+    pub part_clips: Vec<PartClipRow>,
+    /// A part clip is playing (vertex editing is paused).
+    pub part_clip_playing: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -448,899 +527,140 @@ pub struct DiagnosticsStatus {
     pub sample_count: u32,
 }
 
-pub fn draw_side_panel(
-    ctx: &Context,
-    selected: &mut EditorCategory,
-    current_mode: EditorMode,
+/// The Inspector: transform tool + axis, outliner and the selected
+/// object's details. Drawn inside the right panel's Inspector tab.
+pub(crate) fn draw_inspector_contents(
+    ui: &mut egui::Ui,
     status: &SidePanelStatus,
-    assets: &[AssetMeta],
-) -> Option<SidePanelAction> {
-    let mut action: Option<SidePanelAction> = None;
-    let layout = mode_layout(current_mode);
-
-    egui::SidePanel::left("avatar_studio.side_panel")
-        .resizable(false)
-        .exact_width(SIDE_PANEL_WIDTH)
-        .frame(egui::Frame::none().fill(theme::TOKENS.bg))
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("side-panel-root")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add_space(theme::space::S2);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Avatar Studio")
-                                .heading()
-                                .color(theme::TOKENS.text),
-                        );
-                        ui.label(RichText::new(icons::SPARKLE).color(theme::TOKENS.accent));
-                    });
-                    ui.add_space(theme::space::S2);
-
-                    if !current_mode.implemented() {
-                        components::section(ui, current_mode.label(), current_mode.icon(), |ui| {
-                            let stage = current_mode.coming_soon_stage().unwrap_or(0);
-                            components::empty_state(
-                                ui,
-                                current_mode.icon(),
-                                &format!(
-                                    "{} editor - coming in Stage {}",
-                                    current_mode.label(),
-                                    stage
-                                ),
-                            );
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Categories) {
-                        components::section(ui, "Categories", icons::SLIDERS, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for cat in EditorCategory::ALL {
-                                    if components::tab(
-                                        ui,
-                                        cat.icon(),
-                                        cat.label(),
-                                        *selected == cat,
-                                    )
-                                    .clicked()
-                                    {
-                                        *selected = cat;
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::AssetList) {
-                        components::section(ui, selected.label(), selected.icon(), |ui| {
-                            components::subheader(ui, &format!("{} assets", assets.len()));
-                            ui.add_space(theme::space::S1);
-                            egui::ScrollArea::vertical()
-                                .id_salt("assets-list")
-                                .max_height(144.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    if assets.is_empty() {
-                                        components::empty_state(
-                                            ui,
-                                            icons::IMAGE,
-                                            "No assets in this category yet.",
-                                        );
-                                    } else {
-                                        for asset in assets {
-                                            let thumb_uri =
-                                                thumbnail_uri(asset.thumbnail.as_deref());
-                                            if components::asset_row(
-                                                ui,
-                                                thumb_uri.as_deref(),
-                                                category_icon(asset.category),
-                                                &asset.display_name,
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                action = Some(SidePanelAction::LoadAsset(
-                                                    asset.id.clone(),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                });
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Equipped) {
-                        components::section(ui, "Equipped", icons::USER, |ui| {
-                            if !status.avatar_mode {
-                                components::empty_state(
-                                    ui,
-                                    icons::USER_CIRCLE,
-                                    "Load a body to start equipping.",
-                                );
-                            } else if status.equipped_rows.is_empty() {
-                                components::empty_state(ui, icons::USER, "Nothing equipped.");
-                            } else {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("equipped-list")
-                                    .max_height(132.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        for row in &status.equipped_rows {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(row.slot.label())
-                                                        .strong()
-                                                        .color(theme::TOKENS.text),
-                                                );
-                                                ui.weak(&row.display_name);
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        let unequip_enabled =
-                                                            row.slot != Slot::Body;
-                                                        if ui
-                                                            .add_enabled_ui(unequip_enabled, |ui| {
-                                                                components::icon_button(
-                                                                    ui,
-                                                                    icons::X,
-                                                                    "Unequip slot",
-                                                                )
-                                                            })
-                                                            .inner
-                                                            .clicked()
-                                                        {
-                                                            action =
-                                                                Some(SidePanelAction::UnequipSlot(
-                                                                    row.slot,
-                                                                ));
-                                                        }
-                                                        let color = Color32::from_rgb(
-                                                            (row.color_srgb[0] * 255.0) as u8,
-                                                            (row.color_srgb[1] * 255.0) as u8,
-                                                            (row.color_srgb[2] * 255.0) as u8,
-                                                        );
-                                                        if row.supports_color {
-                                                            let mut srgb = row.color_srgb;
-                                                            let resp =
-                                                                ui.color_edit_button_rgb(&mut srgb);
-                                                            if resp.changed() {
-                                                                action = Some(
-                                                                    SidePanelAction::SetSlotColor(
-                                                                        row.slot, srgb,
-                                                                    ),
-                                                                );
-                                                            }
-                                                        } else {
-                                                            components::swatch(ui, color, false)
-                                                                .on_hover_text("Color locked");
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        }
-                                    });
-                            }
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Gallery) {
-                        components::section(ui, "Gallery", icons::IMAGE, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled_ui(status.can_save_character, |ui| {
-                                        components::primary_button(ui, icons::FLOPPY_DISK, "Save")
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(SidePanelAction::SaveCharacter);
-                                }
-                                if components::secondary_button(
-                                    ui,
-                                    icons::ARROW_CLOCKWISE,
-                                    "Refresh",
-                                )
-                                .clicked()
-                                {
-                                    action = Some(SidePanelAction::RefreshGallery);
-                                }
-                            });
-                            if let Some(label) = &status.last_save_label {
-                                ui.label(
-                                    RichText::new(label)
-                                        .small()
-                                        .color(theme::TOKENS.text_subtle),
-                                );
-                            }
-                            if status.gallery_rows.is_empty() {
-                                components::empty_state(
-                                    ui,
-                                    icons::IMAGE,
-                                    "No saved characters yet.",
-                                );
-                            } else {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("gallery-list")
-                                    .max_height(104.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        for row in &status.gallery_rows {
-                                            if components::gallery_row(
-                                                ui,
-                                                row.thumb_uri.as_deref(),
-                                                &row.name,
-                                                &row.updated_at,
-                                            )
-                                            .clicked()
-                                            {
-                                                action = Some(SidePanelAction::LoadCharacter(
-                                                    row.id.clone(),
-                                                ));
-                                            }
-                                        }
-                                    });
-                            }
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Model) {
-                        components::section(ui, "Model", icons::CUBE, |ui| {
-                            ui.label(
-                                RichText::new(if status.current_mesh_label.is_empty() {
-                                    "cube (placeholder)"
-                                } else {
-                                    status.current_mesh_label.as_str()
-                                })
-                                .color(theme::TOKENS.text_muted),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled_ui(status.can_undo, |ui| {
-                                        components::secondary_button(
-                                            ui,
-                                            icons::ARROW_COUNTER_CLOCKWISE,
-                                            "Undo",
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(SidePanelAction::Undo);
-                                }
-                                if ui
-                                    .add_enabled_ui(status.can_redo, |ui| {
-                                        components::secondary_button(
-                                            ui,
-                                            icons::ARROW_CLOCKWISE,
-                                            "Redo",
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    action = Some(SidePanelAction::Redo);
-                                }
-                                if components::secondary_button(ui, icons::FOLDER_OPEN, "Load GLB")
-                                    .clicked()
-                                {
-                                    action = Some(SidePanelAction::LoadCustomGlb);
-                                }
-                                if components::secondary_button(
-                                    ui,
-                                    icons::ARROW_COUNTER_CLOCKWISE,
-                                    "Reset",
-                                )
-                                .clicked()
-                                {
-                                    action = Some(SidePanelAction::ResetToCube);
-                                }
-                            });
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::MeshEditPanel) {
-                        draw_mesh_edit_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::AiChat) {
-                        draw_ai_chat_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::ProjectPanel) {
-                        draw_project_panel_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::ScriptPanel) {
-                        draw_script_panel_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::AssetSearch) {
-                        draw_asset_search_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::ExpressionGallery) {
-                        draw_expression_gallery_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::ClipGallery) {
-                        draw_clip_gallery_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::ClipTimeline) {
-                        draw_clip_timeline_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::PoseGallery) {
-                        draw_pose_gallery_section(ui, status, &mut action);
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::SkeletonTree) {
-                        components::section(ui, "Skeleton", icons::SPARKLE, |ui| {
-                            draw_validation_summary(ui, status.skeleton_validation.as_ref());
-                            ui.add_space(theme::space::S1);
-                            if status.skeleton_tree.is_empty() {
-                                components::empty_state(
-                                    ui,
-                                    icons::SPARKLE,
-                                    "Load a rigged avatar to inspect bones.",
-                                );
-                            } else {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("skeleton-tree")
-                                    .max_height(220.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        for node in &status.skeleton_tree {
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(node.depth as f32 * 12.0);
-                                                if node.has_children {
-                                                    let arrow =
-                                                        if node.collapsed { "▶" } else { "▼" };
-                                                    if ui.small_button(arrow).clicked() {
-                                                        action = Some(
-                                                            SidePanelAction::ToggleBoneCollapsed(
-                                                                node.id.clone(),
-                                                            ),
-                                                        );
-                                                    }
-                                                } else {
-                                                    ui.add_space(18.0);
-                                                }
-                                                let icon = if node.is_attachment {
-                                                    icons::SPARKLE
-                                                } else {
-                                                    icons::USER
-                                                };
-                                                if components::asset_row(
-                                                    ui,
-                                                    None,
-                                                    icon,
-                                                    &node.name,
-                                                    status.inspector.active.as_deref()
-                                                        == Some(node.id.as_str()),
-                                                )
-                                                .clicked()
-                                                {
-                                                    action = Some(SidePanelAction::SelectObject(
-                                                        node.id.clone(),
-                                                    ));
-                                                }
-                                            });
-                                        }
-                                    });
-                            }
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Export) {
-                        components::section(ui, "Export", icons::FILE_ARROW_DOWN, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut size = status.export_size.max(512);
-                                egui::ComboBox::from_id_salt("png-size")
-                                    .selected_text(size.to_string())
-                                    .show_ui(ui, |ui| {
-                                        for candidate in [512, 1024, 2048] {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut size,
-                                                    candidate,
-                                                    candidate.to_string(),
-                                                )
-                                                .changed()
-                                            {
-                                                action =
-                                                    Some(SidePanelAction::SetExportSize(candidate));
-                                            }
-                                        }
-                                    });
-                                let mut portrait = status.export_portrait;
-                                egui::ComboBox::from_id_salt("png-view")
-                                    .selected_text(if portrait { "Portrait" } else { "Full body" })
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_value(&mut portrait, false, "Full body")
-                                            .changed()
-                                        {
-                                            action =
-                                                Some(SidePanelAction::SetExportPortrait(false));
-                                        }
-                                        if ui
-                                            .selectable_value(&mut portrait, true, "Portrait")
-                                            .changed()
-                                        {
-                                            action = Some(SidePanelAction::SetExportPortrait(true));
-                                        }
-                                    });
-                            });
-                            let mut transparent = status.export_transparent;
-                            if ui
-                                .checkbox(&mut transparent, "Transparent background")
-                                .changed()
-                            {
-                                action = Some(SidePanelAction::SetExportTransparent(transparent));
-                            }
-                            if components::primary_button(ui, icons::FILE_ARROW_DOWN, "Export PNG")
-                                .clicked()
-                            {
-                                action = Some(SidePanelAction::ExportPng);
-                            }
-                            if components::secondary_button(
-                                ui,
-                                icons::FILE_ARROW_DOWN,
-                                "Export GIF",
-                            )
-                            .clicked()
-                            {
-                                action = Some(SidePanelAction::ExportGif);
-                            }
-                            if components::secondary_button(
-                                ui,
-                                icons::FILE_ARROW_DOWN,
-                                "Export model (GLB)",
-                            )
-                            .clicked()
-                            {
-                                action = Some(SidePanelAction::ExportGlb);
-                            }
-                            if let Some(label) = &status.last_export_label {
-                                ui.label(
-                                    RichText::new(label)
-                                        .small()
-                                        .color(theme::TOKENS.text_subtle),
-                                );
-                            }
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Animation) {
-                        components::section(ui, "Animation", icons::SLIDERS, |ui| {
-                            ui.label(
-                                RichText::new(if status.animation_label.is_empty() {
-                                    "No animation"
-                                } else {
-                                    status.animation_label.as_str()
-                                })
-                                .color(theme::TOKENS.text_muted),
-                            );
-                            if !status.has_animation {
-                                components::empty_state(ui, icons::PLAY, "No animation loaded.");
-                            } else {
-                                let mut playing = status.animation_playing;
-                                if ui.checkbox(&mut playing, "Play").changed() {
-                                    action = Some(SidePanelAction::SetAnimationPlaying(playing));
-                                }
-                                let mut looping = status.animation_looping;
-                                if ui.checkbox(&mut looping, "Loop").changed() {
-                                    action = Some(SidePanelAction::SetAnimationLooping(looping));
-                                }
-                                let mut time = status.animation_time;
-                                let duration = status.animation_duration.max(0.0);
-                                let slider = egui::Slider::new(&mut time, 0.0..=duration)
-                                    .show_value(true)
-                                    .text("Time");
-                                if ui.add(slider).changed() {
-                                    action = Some(SidePanelAction::SeekAnimation(time));
-                                }
-                            }
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Expression) {
-                        components::section(ui, "Expression", icons::SMILEY, |ui| {
-                            if !status.has_face {
-                                components::empty_state(ui, icons::SMILEY, "No face loaded.");
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                for expr in Expression::ALL {
-                                    let selected = status.current_expression == expr;
-                                    let resp = ui.add_enabled(
-                                        status.has_face,
-                                        egui::SelectableLabel::new(selected, expr.label()),
-                                    );
-                                    if resp.clicked() {
-                                        action = Some(SidePanelAction::SetExpression(expr));
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(theme::space::S2);
-                    }
-
-                    if layout.has_section(LeftSection::Skinning) {
-                        components::section(ui, "Skinning + Bones", icons::SPARKLE, |ui| {
-                            ui.label(
-                                RichText::new(if status.is_skinned {
-                                    "Skinned mesh"
-                                } else {
-                                    "Static mesh"
-                                })
-                                .color(theme::TOKENS.text_muted),
-                            );
-                            let mut debug_pose = status.debug_pose;
-                            let pose_response = ui.add_enabled(
-                                status.is_skinned && status.has_skeleton && !status.has_animation,
-                                egui::Checkbox::new(&mut debug_pose, "Debug pose"),
-                            );
-                            if pose_response.changed() {
-                                action = Some(SidePanelAction::SetDebugPose(debug_pose));
-                            }
-                            ui.add_space(theme::space::S2);
-                            ui.label(
-                                RichText::new(if status.skeleton_label.is_empty() {
-                                    "No skeleton"
-                                } else {
-                                    status.skeleton_label.as_str()
-                                })
-                                .color(theme::TOKENS.text_muted),
-                            );
-                            let mut show_skeleton = status.show_skeleton;
-                            let response = ui.add_enabled(
-                                status.has_skeleton,
-                                egui::Checkbox::new(&mut show_skeleton, "Show skeleton"),
-                            );
-                            if response.changed() {
-                                action = Some(SidePanelAction::SetShowSkeleton(show_skeleton));
-                            }
-                            for warning in status.skeleton_warnings.iter().take(3) {
-                                ui.colored_label(theme::TOKENS.warning, warning);
-                            }
-                        });
-                    }
-
-                    if status.show_diagnostics && layout.has_section(LeftSection::Diagnostics) {
-                        ui.add_space(theme::space::S2);
-                        components::section(ui, "Diagnostics", icons::SLIDERS, |ui| {
-                            diagnostics_row(
-                                ui,
-                                "FPS",
-                                &format!(
-                                    "{:.1} avg / {:.1} now",
-                                    status.diagnostics.average_fps, status.diagnostics.current_fps
-                                ),
-                            );
-                            diagnostics_row(
-                                ui,
-                                "Frame",
-                                &format!(
-                                    "{:.2} ms last / {:.2} ms p95",
-                                    status.diagnostics.last_frame_ms,
-                                    status.diagnostics.p95_frame_ms
-                                ),
-                            );
-                            diagnostics_row(
-                                ui,
-                                "Passes",
-                                &format!(
-                                    "egui {:.2}, tess {:.2}, pose {:.2}",
-                                    status.diagnostics.egui_ms,
-                                    status.diagnostics.tessellate_ms,
-                                    status.diagnostics.pose_ms
-                                ),
-                            );
-                            diagnostics_row(
-                                ui,
-                                "Render",
-                                &format!(
-                                    "build {:.2}, submit {:.2}",
-                                    status.diagnostics.scene_build_ms,
-                                    status.diagnostics.render_submit_ms
-                                ),
-                            );
-                            diagnostics_row(
-                                ui,
-                                "GPU",
-                                &match status.diagnostics.gpu_ms {
-                                    Some(ms) => format!("{ms:.2} ms"),
-                                    None => "unavailable".to_string(),
-                                },
-                            );
-                            diagnostics_row(
-                                ui,
-                                "Scene",
-                                &format!(
-                                    "{} inst, {} samples",
-                                    status.diagnostics.instance_count,
-                                    status.diagnostics.sample_count
-                                ),
-                            );
-                            diagnostics_row(
-                                ui,
-                                "Mode",
-                                if status.avatar_mode {
-                                    if status.is_skinned {
-                                        "avatar / skinned"
-                                    } else {
-                                        "avatar / static"
-                                    }
-                                } else {
-                                    "static"
-                                },
-                            );
-                            diagnostics_row(
-                                ui,
-                                "State",
-                                &format!(
-                                    "{} skeleton, {} animation",
-                                    if status.show_skeleton { "show" } else { "hide" },
-                                    if status.animation_playing {
-                                        "play"
-                                    } else {
-                                        "pause"
-                                    }
-                                ),
-                            );
-                        });
-                    }
-
-                    if let Some(err) = &status.last_error {
-                        ui.add_space(theme::space::S2);
-                        components::section(ui, "Attention", icons::WARNING, |ui| {
-                            ui.colored_label(theme::TOKENS.error, err);
-                        });
-                    }
-
-                    ui.add_space(theme::space::S2);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Phase 13 - UI/UX polish")
-                                .small()
-                                .color(theme::TOKENS.text_subtle),
-                        );
-                    });
-                    ui.add_space(theme::space::S2);
-                });
+    action: &mut Option<SidePanelAction>,
+) {
+    use theme::{size, space, TOKENS};
+    components::section(ui, "Transform tool", icons::CURSOR, |ui| {
+        let width = ui.available_width();
+        components::tab_strip(ui, |ui| {
+            let w = ((width - 4.0 - 3.0 * 2.0) / 4.0).floor().max(40.0);
+            for tool in EditorTool::ALL {
+                let tip = match tool {
+                    EditorTool::Select => "Select (Q)",
+                    EditorTool::Move => "Move (W)",
+                    EditorTool::Rotate => "Rotate (E)",
+                    EditorTool::Scale => "Scale (R)",
+                };
+                if components::tab_sized(ui, "", tool.label(), status.active_tool == tool, w)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    *action = Some(SidePanelAction::SetActiveTool(tool));
+                }
+            }
         });
-
-    action
-}
-
-pub fn draw_mode_bar(ctx: &Context, current_mode: EditorMode) -> Option<SidePanelAction> {
-    let mut action = None;
-    egui::TopBottomPanel::top("avatar_studio.mode_bar")
-        .resizable(false)
-        .exact_height(MODE_BAR_HEIGHT)
-        .frame(egui::Frame::none().fill(theme::TOKENS.bg))
-        .show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for mode in EditorMode::ALL {
-                    let label = if mode.implemented() {
-                        mode.label().to_string()
-                    } else {
-                        format!("{} {}", mode.label(), icons::WARNING)
-                    };
-                    let response = components::tab(ui, mode.icon(), &label, current_mode == mode);
-                    let response = response.on_hover_text("Mode changes are not undoable");
-                    if response.clicked() {
-                        action = Some(SidePanelAction::SetEditorMode(mode));
+        ui.add_space(space::S1);
+        components::labeled_row_with_height(ui, "Axis", size::CONTROL + 6.0, |ui| {
+            let width = ui.available_width();
+            components::tab_strip(ui, |ui| {
+                let w = ((width - 4.0 - 3.0 * 2.0) / 4.0).floor().max(30.0);
+                for axis in [
+                    AxisConstraint::None,
+                    AxisConstraint::X,
+                    AxisConstraint::Y,
+                    AxisConstraint::Z,
+                ] {
+                    if components::tab_sized(
+                        ui,
+                        "",
+                        axis.label(),
+                        status.axis_constraint == axis,
+                        w,
+                    )
+                    .clicked()
+                    {
+                        *action = Some(SidePanelAction::SetAxisConstraint(axis));
                     }
                 }
             });
         });
-    action
-}
-
-fn category_icon(category: AssetCategory) -> &'static str {
-    match category {
-        AssetCategory::Body | AssetCategory::Head => icons::USER,
-        AssetCategory::Hair | AssetCategory::Material => icons::PALETTE,
-        AssetCategory::Top | AssetCategory::Bottom => icons::SHIRT,
-        AssetCategory::Shoes
-        | AssetCategory::Hat
-        | AssetCategory::Glasses
-        | AssetCategory::Accessory => icons::SNEAKER,
-        AssetCategory::Animation | AssetCategory::Pose => icons::SLIDERS,
-        AssetCategory::Background => icons::IMAGE,
-    }
-}
-
-fn thumbnail_uri(thumbnail: Option<&str>) -> Option<String> {
-    let thumb = thumbnail?;
-    let path = Path::new("assets").join("processed").join(thumb);
-    let abs = std::env::current_dir().ok()?.join(path);
-    if !abs.exists() {
-        return None;
-    }
-    Some(format!(
-        "file:///{}",
-        abs.display().to_string().replace('\\', "/")
-    ))
-}
-
-fn diagnostics_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .small()
-                .color(theme::TOKENS.text_subtle),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(value).small().color(theme::TOKENS.text_muted));
-        });
     });
-}
+    ui.add_space(space::S2);
 
-/// Stage 20 inspector right-side panel. Mirrors the left panel's egui
-/// idiom and returns a single `SidePanelAction` per frame.
-pub fn draw_inspector_panel(ctx: &Context, status: &SidePanelStatus) -> Option<SidePanelAction> {
-    if !status.inspector_visible {
-        return None;
-    }
-    let mut action: Option<SidePanelAction> = None;
-    egui::SidePanel::right("avatar_studio.inspector_panel")
-        .resizable(false)
-        .exact_width(INSPECTOR_PANEL_WIDTH)
-        .frame(egui::Frame::none().fill(theme::TOKENS.bg))
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("inspector-panel-root")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add_space(theme::space::S2);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Inspector")
-                                .heading()
-                                .color(theme::TOKENS.text),
-                        );
-                        ui.label(RichText::new(icons::EYE).color(theme::TOKENS.accent));
-                    });
-                    ui.add_space(theme::space::S1);
-                    ui.horizontal_wrapped(|ui| {
-                        for tool in EditorTool::ALL {
-                            if components::tab(ui, "", tool.label(), status.active_tool == tool)
-                                .clicked()
-                            {
-                                action = Some(SidePanelAction::SetActiveTool(tool));
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Axis: {}", status.axis_constraint.label()))
-                                .small()
-                                .color(theme::TOKENS.text_subtle),
-                        );
-                        for axis in [
-                            AxisConstraint::None,
-                            AxisConstraint::X,
-                            AxisConstraint::Y,
-                            AxisConstraint::Z,
-                        ] {
-                            if components::tab(ui, "", axis.label(), status.axis_constraint == axis)
-                                .clicked()
-                            {
-                                action = Some(SidePanelAction::SetAxisConstraint(axis));
-                            }
-                        }
-                    });
-                    ui.add_space(theme::space::S2);
+    let count = status.inspector.objects.len().to_string();
+    components::collapsible_section(
+        ui,
+        "inspector-outliner",
+        "Outliner",
+        icons::LIST,
+        Some(count.as_str()),
+        true,
+        |ui| {
+            let mut filter = status.inspector.filter.clone();
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut filter)
+                    .hint_text(components::placeholder(format!(
+                        "{}  Filter by name or id",
+                        icons::MAGNIFYING_GLASS
+                    )))
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(0.0, size::CONTROL))
+                    .margin(egui::vec2(8.0, 5.0)),
+            );
+            if response.changed() && filter != status.inspector.filter {
+                *action = Some(SidePanelAction::SetInspectorFilter(filter.clone()));
+            }
+            ui.add_space(space::S1);
 
-                    components::section(ui, "Outliner", icons::SLIDERS, |ui| {
-                        let mut filter = status.inspector.filter.clone();
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut filter)
-                                .hint_text("Filter by name or id"),
-                        );
-                        if response.changed() && filter != status.inspector.filter {
-                            action = Some(SidePanelAction::SetInspectorFilter(filter.clone()));
-                        }
-                        ui.add_space(theme::space::S1);
-
-                        if status.inspector.objects.is_empty() {
-                            components::empty_state(
-                                ui,
-                                icons::IMAGE,
-                                "No objects match this filter.",
-                            );
-                        } else {
-                            components::subheader(
-                                ui,
-                                &format!("{} objects", status.inspector.objects.len()),
-                            );
-                            ui.add_space(theme::space::S1);
-                            egui::ScrollArea::vertical()
-                                .id_salt("inspector-outliner")
-                                .max_height(220.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    for row in &status.inspector.objects {
-                                        let active = status.inspector.active.as_deref()
-                                            == Some(row.id.as_str());
-                                        let label = format!(
-                                            "{}{}  [{}]",
-                                            "  ".repeat(row.depth as usize),
-                                            row.name,
-                                            crate::inspector::kind_label(row.kind),
-                                        );
-                                        if components::asset_row(
-                                            ui,
-                                            None,
-                                            icon_for(row.kind),
-                                            &label,
-                                            active,
-                                        )
-                                        .clicked()
-                                        {
-                                            action =
-                                                Some(SidePanelAction::SelectObject(row.id.clone()));
-                                        }
-                                    }
-                                });
-                            ui.add_space(theme::space::S1);
+            if status.inspector.objects.is_empty() {
+                components::empty_state(ui, icons::IMAGE, "No objects match this filter.");
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector-outliner")
+                    .max_height(200.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for row in &status.inspector.objects {
+                            let active =
+                                status.inspector.active.as_deref() == Some(row.id.as_str());
                             ui.horizontal(|ui| {
-                                if status.inspector.active.is_some()
-                                    && components::secondary_button(ui, icons::X, "Clear selection")
-                                        .clicked()
+                                ui.add_space(row.depth as f32 * 12.0);
+                                let kind = crate::inspector::kind_label(row.kind);
+                                if components::item_row(
+                                    ui,
+                                    icon_for(row.kind),
+                                    &row.name,
+                                    Some((kind, TOKENS.text_subtle)),
+                                    active,
+                                )
+                                .clicked()
                                 {
-                                    action = Some(SidePanelAction::DeselectAll);
+                                    *action = Some(SidePanelAction::SelectObject(row.id.clone()));
                                 }
                             });
                         }
                     });
-                    ui.add_space(theme::space::S2);
+                if status.inspector.active.is_some() {
+                    ui.add_space(space::S1);
+                    if components::secondary_button(ui, icons::X, "Clear selection").clicked() {
+                        *action = Some(SidePanelAction::DeselectAll);
+                    }
+                }
+            }
+        },
+    );
+    ui.add_space(space::S2);
 
-                    components::section(ui, "Details", icons::USER_CIRCLE, |ui| {
-                        match status.inspector.detail.as_ref() {
-                            None => {
-                                components::empty_state(ui, icons::EYE, "Nothing selected.");
-                            }
-                            Some(detail) => {
-                                if let Some(a) = draw_inspector_detail(
-                                    ui,
-                                    detail,
-                                    status.active_tool,
-                                    status.axis_constraint,
-                                ) {
-                                    action = Some(a);
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(theme::space::S2);
-                });
-        });
-    action
+    components::section(ui, "Details", icons::INFO, |ui| {
+        match status.inspector.detail.as_ref() {
+            None => {
+                components::empty_state(ui, icons::CURSOR, "Select an object in the outliner.");
+            }
+            Some(detail) => {
+                if let Some(a) =
+                    draw_inspector_detail(ui, detail, status.active_tool, status.axis_constraint)
+                {
+                    *action = Some(a);
+                }
+            }
+        }
+    });
 }
 
 fn icon_for(kind: scene::SceneObjectKind) -> &'static str {
@@ -1637,7 +957,7 @@ fn draw_inspector_detail(
     action
 }
 
-fn draw_validation_summary(
+pub(crate) fn draw_validation_summary(
     ui: &mut egui::Ui,
     validation: Option<&scene::SkeletonValidationReport>,
 ) {
@@ -1915,16 +1235,7 @@ fn transform_section(
 }
 
 fn field_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .small()
-                .color(theme::TOKENS.text_subtle),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(value).small().color(theme::TOKENS.text));
-        });
-    });
+    components::field_row(ui, label, value);
 }
 
 fn format_vec3(v: [f32; 3]) -> String {
@@ -1942,30 +1253,8 @@ fn vec3_drag_row(
     axis: AxisConstraint,
     locked: bool,
 ) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .small()
-                .color(theme::TOKENS.text_subtle),
-        );
-        let mut response = ui.label("");
-        for (index, axis_label) in ["X", "Y", "Z"].into_iter().enumerate() {
-            let enabled = !locked && axis_channel_enabled(axis, index);
-            ui.label(
-                RichText::new(axis_label)
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            let drag = egui::DragValue::new(&mut value[index])
-                .speed(0.01)
-                .range(-100.0..=100.0)
-                .fixed_decimals(3);
-            let drag_response = ui.add_enabled(enabled, drag);
-            response |= drag_response;
-        }
-        response
-    })
-    .inner
+    let enabled = [0, 1, 2].map(|index| !locked && axis_channel_enabled(axis, index));
+    components::vec3_row(ui, label, value, 0.01, 3, -100.0..=100.0, enabled)
 }
 
 fn axis_channel_enabled(axis: AxisConstraint, index: usize) -> bool {
@@ -1992,947 +1281,4 @@ fn euler_deg_to_quat(rotation_deg: [f32; 3]) -> [f32; 4] {
     )
     .normalize()
     .to_array()
-}
-
-fn draw_clip_gallery_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Clips", icons::SLIDERS, |ui| {
-        // "New clip" form.
-        let name_id = egui::Id::new("clip_create_name_input");
-        let fps_id = egui::Id::new("clip_create_fps");
-        let frames_id = egui::Id::new("clip_create_frames");
-        let loop_id = egui::Id::new("clip_create_loop");
-        let mut new_name: String = ui.memory(|m| m.data.get_temp(name_id).unwrap_or_default());
-        let mut new_fps: u32 = ui.memory(|m| m.data.get_temp(fps_id).unwrap_or(30u32));
-        let mut new_frames: u32 = ui.memory(|m| m.data.get_temp(frames_id).unwrap_or(60u32));
-        let mut new_loop: bool = ui.memory(|m| m.data.get_temp(loop_id).unwrap_or(true));
-
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut new_name)
-                    .hint_text("Clip name…")
-                    .desired_width(90.0),
-            );
-            ui.add(
-                egui::DragValue::new(&mut new_fps)
-                    .range(1..=120)
-                    .suffix(" fps"),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut new_frames)
-                    .range(1..=3600)
-                    .suffix(" fr"),
-            );
-            ui.checkbox(&mut new_loop, "Loop");
-            let can_create = !new_name.trim().is_empty();
-            if ui
-                .add_enabled(can_create, egui::Button::new("Create"))
-                .clicked()
-            {
-                *action = Some(SidePanelAction::CreateClip {
-                    name: new_name.trim().to_string(),
-                    fps: new_fps,
-                    duration_frames: new_frames,
-                    looping: new_loop,
-                });
-                new_name.clear();
-            }
-        });
-
-        ui.memory_mut(|m| m.data.insert_temp(name_id, new_name));
-        ui.memory_mut(|m| m.data.insert_temp(fps_id, new_fps));
-        ui.memory_mut(|m| m.data.insert_temp(frames_id, new_frames));
-        ui.memory_mut(|m| m.data.insert_temp(loop_id, new_loop));
-
-        ui.add_space(theme::space::S1);
-
-        if status.clip_gallery.is_empty() {
-            components::empty_state(
-                ui,
-                icons::SLIDERS,
-                "No clips yet. Fill in the form above and press Create.",
-            );
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("clip-gallery")
-                .max_height(160.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for row in &status.clip_gallery {
-                        ui.horizontal(|ui| {
-                            if components::asset_row(
-                                ui,
-                                None,
-                                icons::SLIDERS,
-                                &row.name,
-                                row.active,
-                            )
-                            .clicked()
-                            {
-                                *action = Some(SidePanelAction::ApplyClip(row.id.clone()));
-                            }
-                            ui.label(
-                                RichText::new(format!("{}fps {}fr", row.fps, row.duration_frames))
-                                    .small()
-                                    .color(theme::TOKENS.text_subtle),
-                            );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(icons::TRASH)
-                                            .small()
-                                            .color(theme::TOKENS.text_subtle),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                *action = Some(SidePanelAction::DeleteClip(row.id.clone()));
-                            }
-                        });
-                    }
-                });
-        }
-    });
-}
-
-fn draw_clip_timeline_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Timeline", icons::SLIDERS, |ui| {
-        let Some(active_clip) = status
-            .clip_gallery
-            .iter()
-            .find(|r| Some(r.id.as_str()) == status.active_clip_id.as_deref())
-        else {
-            components::empty_state(
-                ui,
-                icons::SLIDERS,
-                "No clip active. Apply a clip from the gallery above.",
-            );
-            return;
-        };
-
-        // Frame scrubber.
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Frame")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            let mut frame = status.current_frame;
-            if ui
-                .add(
-                    egui::DragValue::new(&mut frame)
-                        .range(0..=active_clip.duration_frames)
-                        .speed(1.0),
-                )
-                .changed()
-            {
-                *action = Some(SidePanelAction::SeekToFrame(frame));
-            }
-            ui.label(
-                RichText::new(format!(
-                    "/ {} fr  {}fps",
-                    active_clip.duration_frames, status.animation_fps
-                ))
-                .small()
-                .color(theme::TOKENS.text_subtle),
-            );
-        });
-        ui.add_space(theme::space::S1);
-
-        if status.timeline_tracks.is_empty() {
-            ui.label(
-                RichText::new("No keyframes yet. Select a bone and press '+' to insert one.")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("clip-timeline")
-                .max_height(200.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for track in &status.timeline_tracks {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&track.display_name)
-                                    .small()
-                                    .color(theme::TOKENS.text),
-                            );
-                            for &f in &track.keyframe_frames {
-                                let chip = ui.small_button(format!("f:{f}"));
-                                if chip.clicked() {
-                                    *action = Some(SidePanelAction::SeekToFrame(f));
-                                }
-                                chip.context_menu(|ui| {
-                                    if ui.button("Delete").clicked() {
-                                        *action = Some(SidePanelAction::DeleteKeyframe {
-                                            clip_id: status
-                                                .active_clip_id
-                                                .clone()
-                                                .unwrap_or_default(),
-                                            bone_id: track.bone_id.clone(),
-                                            frame: f,
-                                        });
-                                        ui.close_menu();
-                                    }
-                                });
-                            }
-                            // "+" inserts keyframe for this bone at current frame.
-                            if ui.small_button("+").clicked() {
-                                *action = Some(SidePanelAction::InsertKeyframe {
-                                    bone_id: track.bone_id.clone(),
-                                });
-                            }
-                        });
-                    }
-                });
-        }
-    });
-}
-
-fn draw_mesh_edit_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Mesh Edit", icons::CUBE, |ui| {
-        // ── Manual sculpting (primary) ───────────────────────────────────────
-        if status.mesh_edit_vertex_count == 0 {
-            ui.label(
-                RichText::new("Load a model to sculpt its mesh.")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-        } else {
-            ui.label(
-                RichText::new(format!("{} vertices", status.mesh_edit_vertex_count))
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            match status.mesh_edit_selected {
-                Some(idx) => {
-                    ui.label(RichText::new(format!("Selected: vertex #{idx}")).small());
-                }
-                None => {
-                    ui.label(
-                        RichText::new("Click a vertex dot to select it.")
-                            .small()
-                            .color(theme::TOKENS.text_subtle),
-                    );
-                }
-            }
-
-            // Proportional brush: drag a region together (face fatter/thinner).
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new("Brush radius (0 = single vertex)")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            let mut frac = status.mesh_edit_brush_frac;
-            if ui
-                .add(egui::Slider::new(&mut frac, 0.0..=0.6).fixed_decimals(2))
-                .changed()
-            {
-                *action = Some(SidePanelAction::SetMeshBrushRadius(frac));
-            }
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new(if status.mesh_edit_brush_frac > 0.0 {
-                    "Drag a vertex — the surrounding region follows (push out = fatter). Ctrl+Z to undo."
-                } else {
-                    "Drag a vertex to reshape. Raise the brush to sculpt regions. Ctrl+Z to undo."
-                })
-                .small()
-                .color(theme::TOKENS.text_subtle),
-            );
-        }
-
-        // ── AI generation (secondary, collapsed — REPLACES the model) ─────────
-        ui.add_space(theme::space::S2);
-        egui::CollapsingHeader::new(
-            RichText::new("  AI generate (experimental — replaces model)")
-                .small()
-                .color(theme::TOKENS.text_subtle),
-        )
-        .id_salt("mesh-ai-gen")
-        .show(ui, |ui| {
-            if !status.mesh_gen_character.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "Detected: {} ({} parts)",
-                        status.mesh_gen_character, status.mesh_gen_part_count
-                    ))
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-                );
-            }
-            ui.add_enabled_ui(!status.mesh_gen_loading, |ui| {
-                if ui
-                    .button(if status.mesh_gen_loading {
-                        "Generating…"
-                    } else {
-                        "Generate low-poly proxy"
-                    })
-                    .clicked()
-                {
-                    *action = Some(SidePanelAction::GenerateMeshFromModel(None));
-                }
-                let mut refine = status.mesh_gen_refine_text.clone();
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut refine)
-                        .hint_text("refine: e.g. make the tail longer")
-                        .desired_width(f32::INFINITY),
-                );
-                if resp.changed() {
-                    *action = Some(SidePanelAction::SetMeshGenRefineText(refine.clone()));
-                }
-                if ui
-                    .add_enabled(!refine.trim().is_empty(), egui::Button::new("Refine"))
-                    .clicked()
-                {
-                    *action = Some(SidePanelAction::GenerateMeshFromModel(Some(refine)));
-                }
-            });
-        });
-    });
-}
-
-fn draw_ai_chat_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "AI Assistant", icons::SPARKLE, |ui| {
-        // ── Provider + Model settings (collapsible) ──────────────────────────
-        egui::CollapsingHeader::new(
-            RichText::new("  OpenAI settings")
-                .small()
-                .color(theme::TOKENS.text_subtle),
-        )
-        .id_salt("ai-settings")
-        .show(ui, |ui| {
-            // API key (session-only, not saved to disk)
-            ui.label(
-                RichText::new("API key (not saved)")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            let key_id = egui::Id::new("ai_api_key");
-            let mut key: String = ui.memory(|m| m.data.get_temp(key_id).unwrap_or_default());
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut key)
-                    .password(true)
-                    .hint_text("sk-…")
-                    .desired_width(f32::INFINITY),
-            );
-            if resp.changed() {
-                *action = Some(SidePanelAction::AiSetApiKey(key.clone()));
-            }
-            ui.memory_mut(|m| m.data.insert_temp(key_id, key));
-
-            // Model override
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new("Model (leave blank for default)")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            let mut model = status.ai_model.clone();
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut model)
-                    .hint_text("e.g. claude-opus-4-7")
-                    .desired_width(f32::INFINITY),
-            );
-            if resp.changed() {
-                *action = Some(SidePanelAction::AiSetModel(model));
-            }
-        });
-
-        ui.add_space(theme::space::S1);
-
-        // ── Message history ───────────────────────────────────────────────────
-        let history_height = if status.ai_messages.is_empty() {
-            40.0
-        } else {
-            160.0
-        };
-        egui::ScrollArea::vertical()
-            .id_salt("ai-chat-history")
-            .max_height(history_height)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                if status.ai_messages.is_empty() {
-                    ui.label(
-                        RichText::new("Ask the AI anything about your avatar…")
-                            .small()
-                            .italics()
-                            .color(theme::TOKENS.text_subtle),
-                    );
-                }
-                for (role, content) in &status.ai_messages {
-                    let (prefix, color) = if role == "user" {
-                        ("You", theme::TOKENS.accent)
-                    } else {
-                        ("AI", theme::TOKENS.text)
-                    };
-                    ui.add_space(theme::space::S1);
-                    ui.label(RichText::new(prefix).small().strong().color(color));
-                    ui.label(RichText::new(content).small().color(theme::TOKENS.text));
-                }
-            });
-
-        // ── Error display ─────────────────────────────────────────────────────
-        if let Some(err) = &status.ai_last_error {
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new(format!("Error: {err}"))
-                    .small()
-                    .color(theme::TOKENS.error),
-            );
-        }
-
-        if let Some(err) = &status.ai_proposal_parse_error {
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new(format!("Proposal parse error: {err}"))
-                    .small()
-                    .color(theme::TOKENS.error),
-            );
-        }
-
-        if status.ai_has_proposal {
-            ui.add_space(theme::space::S1);
-            ui.separator();
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new("Command proposal")
-                    .small()
-                    .strong()
-                    .color(theme::TOKENS.text),
-            );
-            if !status.ai_proposal_summary.is_empty() {
-                ui.label(
-                    RichText::new(&status.ai_proposal_summary)
-                        .small()
-                        .color(theme::TOKENS.text_subtle),
-                );
-            }
-            ui.horizontal_wrapped(|ui| {
-                let (validity_label, validity_color) = if status.ai_proposal_valid {
-                    ("Dry-run OK", theme::TOKENS.success)
-                } else {
-                    ("Needs fixes", theme::TOKENS.error)
-                };
-                ui.label(RichText::new(validity_label).small().color(validity_color));
-                if status.ai_proposal_requires_approval {
-                    ui.label(
-                        RichText::new("Approval required")
-                            .small()
-                            .color(theme::TOKENS.warning),
-                    );
-                }
-                if let Some(confidence) = status.ai_proposal_confidence {
-                    ui.label(
-                        RichText::new(format!("Confidence {:.0}%", confidence * 100.0))
-                            .small()
-                            .color(theme::TOKENS.text_subtle),
-                    );
-                }
-            });
-
-            for row in &status.ai_proposal_commands {
-                ui.add_space(theme::space::S1);
-                ui.label(
-                    RichText::new(format!("{} {}", icons::SPARKLE, row.command_name))
-                        .small()
-                        .color(theme::TOKENS.text),
-                );
-                if !row.comment.is_empty() {
-                    ui.label(
-                        RichText::new(&row.comment)
-                            .small()
-                            .color(theme::TOKENS.text_subtle),
-                    );
-                }
-            }
-
-            if !status.ai_proposal_changes.is_empty() {
-                ui.add_space(theme::space::S1);
-                ui.label(
-                    RichText::new("Predicted changes")
-                        .small()
-                        .strong()
-                        .color(theme::TOKENS.text),
-                );
-                for change in status.ai_proposal_changes.iter().take(8) {
-                    ui.label(
-                        RichText::new(change)
-                            .small()
-                            .color(theme::TOKENS.text_subtle),
-                    );
-                }
-            }
-
-            if !status.ai_proposal_warnings.is_empty() {
-                ui.add_space(theme::space::S1);
-                ui.label(
-                    RichText::new("Warnings")
-                        .small()
-                        .strong()
-                        .color(theme::TOKENS.warning),
-                );
-                for warning in &status.ai_proposal_warnings {
-                    ui.label(RichText::new(warning).small().color(theme::TOKENS.warning));
-                }
-            }
-
-            if !status.ai_proposal_errors.is_empty() {
-                ui.add_space(theme::space::S1);
-                ui.label(
-                    RichText::new("Errors")
-                        .small()
-                        .strong()
-                        .color(theme::TOKENS.error),
-                );
-                for error in &status.ai_proposal_errors {
-                    ui.label(RichText::new(error).small().color(theme::TOKENS.error));
-                }
-            }
-
-            ui.add_space(theme::space::S1);
-            ui.horizontal_wrapped(|ui| {
-                if components::secondary_button(ui, icons::ARROW_CLOCKWISE, "Dry-run").clicked() {
-                    *action = Some(SidePanelAction::AiDryRunProposal);
-                }
-                if ui
-                    .add_enabled(
-                        status.ai_proposal_valid && !status.ai_loading,
-                        egui::Button::new(RichText::new(format!("{} Apply", icons::PLAY)).small()),
-                    )
-                    .clicked()
-                {
-                    *action = Some(SidePanelAction::AiApplyProposal);
-                }
-                if components::secondary_button(ui, icons::FLOPPY_DISK, "Save as script").clicked()
-                {
-                    *action = Some(SidePanelAction::AiSaveProposalAsScript);
-                }
-                if components::secondary_button(ui, icons::X, "Reject").clicked() {
-                    *action = Some(SidePanelAction::AiRejectProposal);
-                }
-            });
-        }
-
-        ui.add_space(theme::space::S1);
-
-        // ── Input + send ──────────────────────────────────────────────────────
-        let input_id = egui::Id::new("ai_chat_input");
-        let mut input: String = ui.memory(|m| m.data.get_temp(input_id).unwrap_or_default());
-
-        let resp = ui.add(
-            egui::TextEdit::multiline(&mut input)
-                .hint_text("Type a message…")
-                .desired_width(f32::INFINITY)
-                .desired_rows(2),
-        );
-        ui.memory_mut(|m| m.data.insert_temp(input_id, input.clone()));
-
-        let can_send = !input.trim().is_empty() && !status.ai_loading;
-        let send_label = if status.ai_loading {
-            "Thinking…"
-        } else {
-            "Send"
-        };
-
-        ui.horizontal(|ui| {
-            if components::primary_button(ui, icons::PLAY, send_label).clicked() && can_send {
-                *action = Some(SidePanelAction::AiSendMessage(input.trim().to_string()));
-                ui.memory_mut(|m| m.data.insert_temp(input_id, String::new()));
-            }
-            if components::secondary_button(ui, icons::TRASH, "Clear").clicked() {
-                *action = Some(SidePanelAction::AiClearChat);
-            }
-        });
-
-        // Send on Ctrl+Enter (when the text field is focused).
-        if resp.has_focus()
-            && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
-            && can_send
-        {
-            *action = Some(SidePanelAction::AiSendMessage(input.trim().to_string()));
-            ui.memory_mut(|m| m.data.insert_temp(input_id, String::new()));
-        }
-    });
-}
-
-fn draw_project_panel_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Project", icons::FOLDER_OPEN, |ui| {
-        // Current project display.
-        if status.current_project_path.is_empty() {
-            ui.label(
-                RichText::new("No project open.")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-        } else {
-            let short = std::path::Path::new(&status.current_project_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&status.current_project_path);
-            ui.label(
-                RichText::new(short)
-                    .small()
-                    .strong()
-                    .color(theme::TOKENS.text),
-            );
-        }
-
-        ui.add_space(theme::space::S1);
-
-        // New / Open / Save / Save As row.
-        ui.horizontal(|ui| {
-            if components::secondary_button(ui, icons::SPARKLE, "New").clicked() {
-                *action = Some(SidePanelAction::NewProject);
-            }
-            if components::secondary_button(ui, icons::FOLDER_OPEN, "Open…").clicked() {
-                // Dispatch with empty path — the app resolves via a file dialog.
-                *action = Some(SidePanelAction::OpenProject(String::new()));
-            }
-        });
-        ui.horizontal(|ui| {
-            if components::secondary_button(ui, icons::FLOPPY_DISK, "Save").clicked() {
-                *action = Some(SidePanelAction::SaveProject);
-            }
-            if components::secondary_button(ui, icons::FLOPPY_DISK, "Save As…").clicked() {
-                *action = Some(SidePanelAction::SaveProjectAs(String::new()));
-            }
-        });
-
-        // Recent projects list.
-        if !status.recent_projects.is_empty() {
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new("Recent")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("recent-projects")
-                .max_height(80.0)
-                .show(ui, |ui| {
-                    for path in &status.recent_projects {
-                        let short = std::path::Path::new(path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(path.as_str());
-                        let resp = ui.selectable_label(false, RichText::new(short).small());
-                        if resp.clicked() {
-                            *action = Some(SidePanelAction::OpenProject(path.clone()));
-                        }
-                    }
-                });
-        }
-    });
-}
-
-fn draw_script_panel_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Script", icons::SLIDERS, |ui| {
-        // Script file path input + Load button.
-        let path_id = egui::Id::new("script_path_input");
-        let mut path: String = ui.memory(|m| m.data.get_temp(path_id).unwrap_or_default());
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut path)
-                    .hint_text("path/to/script.json")
-                    .desired_width(130.0),
-            );
-            if components::secondary_button(ui, icons::FOLDER_OPEN, "Load").clicked() {
-                *action = Some(SidePanelAction::LoadScript(path.clone()));
-            }
-        });
-        ui.memory_mut(|m| m.data.insert_temp(path_id, path));
-
-        if !status.script_name.is_empty() {
-            ui.add_space(theme::space::S1);
-            ui.label(
-                RichText::new(format!(
-                    "{} ({} steps)",
-                    status.script_name, status.script_step_count
-                ))
-                .small()
-                .color(theme::TOKENS.text),
-            );
-            ui.horizontal(|ui| {
-                if components::secondary_button(ui, icons::EYE, "Dry-Run").clicked() {
-                    *action = Some(SidePanelAction::DryRunScript);
-                }
-                if components::primary_button(ui, icons::PLAY, "Execute").clicked() {
-                    *action = Some(SidePanelAction::ExecuteScript);
-                }
-            });
-        } else {
-            ui.label(
-                RichText::new("No script loaded. Enter a path and press Load.")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-        }
-
-        ui.add_space(theme::space::S1);
-        if components::secondary_button(ui, icons::FILE_ARROW_DOWN, "Export History").clicked() {
-            *action = Some(SidePanelAction::ExportHistoryAsScript);
-        }
-
-        if !status.script_run_results.is_empty() {
-            ui.add_space(theme::space::S1);
-            let label = if status.script_last_dry_run {
-                "Dry-Run Results"
-            } else {
-                "Run Results"
-            };
-            ui.label(
-                RichText::new(format!("{label}: {}", status.script_run_summary))
-                    .small()
-                    .strong()
-                    .color(if status.script_run_summary.contains("FAILED") {
-                        theme::TOKENS.error
-                    } else {
-                        theme::TOKENS.success
-                    }),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("script-results")
-                .max_height(140.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for row in &status.script_run_results {
-                        ui.horizontal(|ui| {
-                            let icon = if row.success {
-                                icons::SPARKLE
-                            } else {
-                                icons::WARNING
-                            };
-                            let color = if row.success {
-                                theme::TOKENS.success
-                            } else {
-                                theme::TOKENS.error
-                            };
-                            ui.label(RichText::new(icon).small().color(color));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}. {}",
-                                    row.step_index + 1,
-                                    row.command_name
-                                ))
-                                .small()
-                                .color(theme::TOKENS.text),
-                            );
-                            if !row.note.is_empty() {
-                                ui.label(
-                                    RichText::new(&row.note)
-                                        .small()
-                                        .color(theme::TOKENS.text_subtle),
-                                );
-                            }
-                        });
-                    }
-                });
-        }
-    });
-}
-
-fn draw_asset_search_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Search Assets", icons::IMAGE, |ui| {
-        let mut query = status.asset_search_query.clone();
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut query)
-                .hint_text("Search by name, tag, id…")
-                .desired_width(f32::INFINITY),
-        );
-        if resp.changed() {
-            *action = Some(SidePanelAction::SetAssetSearchQuery(query.clone()));
-        }
-
-        let mut compat = status.asset_search_compatible_only;
-        if ui
-            .checkbox(&mut compat, "Compatible with current avatar")
-            .changed()
-        {
-            *action = Some(SidePanelAction::SetAssetSearchCompatibleOnly(compat));
-        }
-
-        if status.asset_search_query.is_empty() && status.asset_search_results.is_empty() {
-            ui.label(
-                RichText::new("Type above to search all assets.")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-            return;
-        }
-
-        ui.add_space(theme::space::S1);
-        if status.asset_search_results.is_empty() {
-            components::empty_state(ui, icons::IMAGE, "No matching assets.");
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("asset-search-results")
-                .max_height(180.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for row in &status.asset_search_results {
-                        ui.horizontal(|ui| {
-                            if components::asset_row(
-                                ui,
-                                None,
-                                icons::IMAGE,
-                                &row.display_name,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                *action = Some(SidePanelAction::LoadAsset(row.id.clone()));
-                            }
-                            if !row.top_reason.is_empty() {
-                                ui.label(
-                                    RichText::new(&row.top_reason)
-                                        .small()
-                                        .color(theme::TOKENS.text_subtle),
-                                );
-                            }
-                        });
-                    }
-                });
-        }
-    });
-}
-
-fn draw_expression_gallery_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Expressions", icons::SMILEY, |ui| {
-        if status.expression_gallery.is_empty() {
-            components::empty_state(ui, icons::SMILEY, "No expression presets available.");
-        } else {
-            for row in &status.expression_gallery {
-                if ui
-                    .add(egui::SelectableLabel::new(row.active, &row.label))
-                    .clicked()
-                {
-                    *action = Some(SidePanelAction::ApplyExpressionPreset(row.id.clone()));
-                }
-            }
-        }
-        ui.add_space(theme::space::S1);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Blend Weight")
-                    .small()
-                    .color(theme::TOKENS.text_subtle),
-            );
-        });
-        let mut weight = status.expression_blend_weight;
-        let slider = egui::Slider::new(&mut weight, 0.0..=1.0)
-            .show_value(true)
-            .fixed_decimals(2);
-        if ui.add(slider).changed() {
-            *action = Some(SidePanelAction::SetBlendWeight(weight));
-        }
-    });
-}
-
-fn draw_pose_gallery_section(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::section(ui, "Poses", icons::USER, |ui| {
-        // Toolbar: save name input + Save button + Reset button.
-        let name_id = egui::Id::new("pose_save_name_input");
-        let mut save_name: String = ui.memory(|m| m.data.get_temp(name_id).unwrap_or_default());
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut save_name)
-                    .hint_text("Pose name…")
-                    .desired_width(110.0),
-            );
-            let can_save = !save_name.trim().is_empty();
-            if ui
-                .add_enabled(can_save, egui::Button::new("Save"))
-                .clicked()
-            {
-                *action = Some(SidePanelAction::SavePose {
-                    name: save_name.trim().to_string(),
-                });
-                save_name.clear();
-            }
-            if components::secondary_button(ui, icons::ARROW_COUNTER_CLOCKWISE, "Reset").clicked() {
-                *action = Some(SidePanelAction::ResetPose);
-            }
-        });
-        ui.memory_mut(|m| m.data.insert_temp(name_id, save_name));
-
-        ui.add_space(theme::space::S1);
-
-        if status.pose_gallery.is_empty() {
-            components::empty_state(
-                ui,
-                icons::USER,
-                "No poses saved. Adjust bone transforms then press Save.",
-            );
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("pose-gallery")
-                .max_height(200.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for row in &status.pose_gallery {
-                        ui.horizontal(|ui| {
-                            if components::asset_row(ui, None, icons::USER, &row.name, row.active)
-                                .clicked()
-                            {
-                                *action = Some(SidePanelAction::ApplyPose(row.id.clone()));
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(icons::TRASH)
-                                            .small()
-                                            .color(theme::TOKENS.text_subtle),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                *action = Some(SidePanelAction::DeletePose(row.id.clone()));
-                            }
-                        });
-                    }
-                });
-        }
-    });
 }

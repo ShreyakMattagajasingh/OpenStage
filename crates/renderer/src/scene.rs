@@ -67,6 +67,10 @@ pub struct SceneInstance<'a> {
     pub mesh: &'a Mesh,
     pub model: Mat4,
     pub material: &'a Material,
+    /// Bone palette for a skinned mesh, or the rigid-part palette
+    /// (`animation::part_skinning_palette`) for a mesh with `rigid_parts`.
+    /// Ignored for other meshes. One palette is uploaded per frame: the first
+    /// instance that supplies one wins.
     pub skinning_palette: Option<&'a SkinningPalette>,
 }
 
@@ -352,7 +356,8 @@ impl SceneRenderer {
         }
         let used_count = instances.len().min(max);
         for (i, instance) in instances.iter().enumerate().take(used_count) {
-            let skinning_enabled = instance.skinning_palette.is_some() && instance.mesh.is_skinned;
+            let skinning_enabled = instance.skinning_palette.is_some()
+                && (instance.mesh.is_skinned || instance.mesh.rigid_parts);
             let inst_u = InstanceUniforms {
                 model: instance.model.to_cols_array_2d(),
                 base_color: instance.material.base_color,

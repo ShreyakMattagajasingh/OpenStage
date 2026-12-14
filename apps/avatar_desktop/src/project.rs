@@ -8,7 +8,7 @@
 //! project files written by a newer version of the tool survive a round-trip
 //! through an older version without data loss.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,10 @@ pub struct ProjectFileV1 {
     /// Sculpted vertex positions. Absent when the model is unedited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_edit: Option<ProjectMeshEdit>,
+
+    /// Rigid-part motion clips (spin a rotor, fly forward…).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_clips: Vec<animation::PartClip>,
 
     #[serde(default)]
     pub skeleton: ProjectSkeletonState,
@@ -82,6 +86,7 @@ impl ProjectFileV1 {
             avatar: ProjectAvatarState::default(),
             model: None,
             mesh_edit: None,
+            part_clips: Vec::new(),
             skeleton: ProjectSkeletonState::default(),
             poses: Vec::new(),
             clips: Vec::new(),
@@ -140,6 +145,14 @@ pub enum ProjectModel {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMeshEdit {
     pub positions: Vec<[f32; 3]>,
+    /// Edited normals (parts rotated with `part.place`), parallel to
+    /// `positions`. Absent when the file's normals still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// How placed parts sit relative to the file (rotation + scale), for the
+    /// Parts panel.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub part_placements: BTreeMap<String, crate::mesh_edit::PartPlacement>,
 }
 
 fn default_expression() -> String {
@@ -539,7 +552,21 @@ mod tests {
             original.model = Some(model);
             original.mesh_edit = Some(ProjectMeshEdit {
                 positions: vec![[0.1, -2.5, 3.25]],
+                normals: Some(vec![[0.0, 0.70710677, -0.70710677]]),
+                part_placements: BTreeMap::from([(
+                    "blades_0".to_string(),
+                    crate::mesh_edit::PartPlacement {
+                        rotation: [0.70710677, 0.0, 0.0, 0.70710677],
+                        scale: 1.0,
+                    },
+                )]),
             });
+            original.part_clips = vec![serde_json::from_value(serde_json::json!({
+                "id": "part_clip_flying", "name": "Flying", "durationSeconds": 2.0, "looping": true,
+                "tracks": [ { "kind": "spin", "part": "blades_0", "axis": [0, 1, 0],
+                              "revolutionsPerSecond": 5.0 } ]
+            }))
+            .unwrap()];
             let loaded = ProjectFileV1::from_json(&original.to_json().unwrap()).unwrap();
             assert_eq!(original, loaded);
         }
@@ -551,6 +578,7 @@ mod tests {
         let loaded = ProjectFileV1::from_json(json).unwrap();
         assert!(loaded.model.is_none());
         assert!(loaded.mesh_edit.is_none());
+        assert!(loaded.part_clips.is_empty());
     }
 
     #[test]

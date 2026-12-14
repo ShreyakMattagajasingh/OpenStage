@@ -25,6 +25,12 @@ pub struct Tokens {
     pub success: Color32,
     pub warning: Color32,
     pub error: Color32,
+    /// Neutral highlight behind selected rows / tabs.
+    pub selection: Color32,
+    /// Axis tints for X / Y / Z value fields.
+    pub axis_x: Color32,
+    pub axis_y: Color32,
+    pub axis_z: Color32,
 }
 
 pub mod space {
@@ -37,8 +43,40 @@ pub mod space {
 
 pub mod radius {
     pub const SM: f32 = 3.0;
-    pub const MD: f32 = 4.0;
-    pub const LG: f32 = 6.0;
+    pub const MD: f32 = 5.0;
+    pub const LG: f32 = 8.0;
+    /// Chat bubbles and cards.
+    pub const XL: f32 = 10.0;
+}
+
+/// Fixed chrome sizes (logical points). Every control in the side panels is
+/// `CONTROL` tall and every list row `ROW` tall, so rows line up.
+pub mod size {
+    pub const TOP_BAR: f32 = 44.0;
+    pub const STATUS_BAR: f32 = 24.0;
+    pub const CONTROL: f32 = 26.0;
+    pub const ROW: f32 = 30.0;
+    pub const ICON_BUTTON: f32 = 26.0;
+    /// Width of the label column in property grids ("Centre", "Scale").
+    pub const LABEL_COLUMN: f32 = 58.0;
+
+    pub const LEFT_PANEL_DEFAULT: f32 = 272.0;
+    pub const LEFT_PANEL_MIN: f32 = 236.0;
+    pub const LEFT_PANEL_MAX: f32 = 420.0;
+    pub const RIGHT_PANEL_DEFAULT: f32 = 320.0;
+    pub const RIGHT_PANEL_MIN: f32 = 280.0;
+    pub const RIGHT_PANEL_MAX: f32 = 560.0;
+}
+
+/// Text sizes (logical points).
+pub mod text {
+    pub const SMALL: f32 = 11.0;
+    pub const BODY: f32 = 13.0;
+    pub const BUTTON: f32 = 13.0;
+    pub const MONO: f32 = 12.0;
+    pub const HEADING: f32 = 15.0;
+    /// Section titles in the side panels.
+    pub const SECTION: f32 = 12.0;
 }
 
 pub const TOKENS: Tokens = Tokens {
@@ -63,6 +101,10 @@ pub const TOKENS: Tokens = Tokens {
     success: Color32::from_rgb(0x7e, 0xd4, 0x9a),
     warning: Color32::from_rgb(0xe6, 0xc4, 0x6a),
     error: Color32::from_rgb(0xe8, 0x7d, 0x88),
+    selection: Color32::from_rgb(0x2c, 0x2c, 0x33),
+    axis_x: Color32::from_rgb(0xe0, 0x6c, 0x75),
+    axis_y: Color32::from_rgb(0x8c, 0xc8, 0x7a),
+    axis_z: Color32::from_rgb(0x6f, 0xa8, 0xe8),
 };
 
 pub fn apply(ctx: &egui::Context) {
@@ -75,7 +117,7 @@ pub fn apply(ctx: &egui::Context) {
     visuals.extreme_bg_color = t.bg;
     visuals.code_bg_color = t.panel;
     visuals.hyperlink_color = t.accent;
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x24);
+    visuals.selection.bg_fill = Color32::from_rgb(0x3a, 0x3d, 0x46);
     visuals.selection.stroke = Stroke::new(1.0, t.accent);
     // Crisp 1px window/panel borders.
     visuals.window_stroke = Stroke::new(1.0, t.border);
@@ -102,7 +144,7 @@ pub fn apply(ctx: &egui::Context) {
         bg_stroke: Stroke::new(1.0, t.border),
         rounding: Rounding::same(radius::MD),
         fg_stroke: Stroke::new(1.5, t.text),
-        expansion: 1.0,
+        expansion: 0.0,
     };
     visuals.widgets.active = WidgetVisuals {
         bg_fill: t.surface_active,
@@ -110,22 +152,53 @@ pub fn apply(ctx: &egui::Context) {
         bg_stroke: Stroke::new(1.0, t.accent),
         rounding: Rounding::same(radius::MD),
         fg_stroke: Stroke::new(2.0, t.text),
-        expansion: 1.0,
+        expansion: 0.0,
     };
     visuals.widgets.open = visuals.widgets.active;
+    visuals.menu_rounding = Rounding::same(radius::LG);
+    visuals.window_rounding = Rounding::same(radius::LG);
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 6.0),
+        blur: 18.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(110),
+    };
+    visuals.popup_shadow = visuals.window_shadow;
+    visuals.striped = false;
+    visuals.slider_trailing_fill = true;
+    visuals.collapsing_header_frame = false;
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(space::S2, space::S1);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
-    style.spacing.interact_size.y = 22.0;
-    style.spacing.window_margin = Margin::same(space::S2);
+    style.spacing.item_spacing = Vec2::new(space::S2, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 4.0);
+    style.spacing.interact_size = Vec2::new(40.0, size::CONTROL);
+    style.spacing.icon_width = 15.0;
+    style.spacing.icon_width_inner = 9.0;
+    style.spacing.indent = 14.0;
+    style.spacing.slider_width = 150.0;
+    style.spacing.combo_width = 120.0;
+    style.spacing.text_edit_width = 200.0;
+    style.spacing.menu_margin = Margin::same(space::S1 + 2.0);
+    style.spacing.window_margin = Margin::same(space::S3);
+    style.spacing.scroll = egui::style::ScrollStyle::thin();
     style.interaction.tooltip_delay = 0.3;
     // Snappier transitions read as "crisp".
     style.animation_time = 0.09;
+    let font = |size: f32| egui::FontId::new(size, egui::FontFamily::Proportional);
+    style
+        .text_styles
+        .insert(TextStyle::Small, font(text::SMALL));
+    style.text_styles.insert(TextStyle::Body, font(text::BODY));
+    style
+        .text_styles
+        .insert(TextStyle::Button, font(text::BUTTON));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, font(text::HEADING));
     style.text_styles.insert(
-        TextStyle::Heading,
-        egui::FontId::new(21.0, egui::FontFamily::Proportional),
+        TextStyle::Monospace,
+        egui::FontId::new(text::MONO, egui::FontFamily::Monospace),
     );
     ctx.set_style(style);
 }

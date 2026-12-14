@@ -1,5 +1,5 @@
 use crate::{
-    dry_run::{DryRunBatchReport, DryRunReport},
+    dry_run::{BatchContext, DryRunBatchReport, DryRunReport},
     script::{
         is_scriptable, is_scriptable_source, step_to_envelope, CommandScript, HistoryExportOptions,
         ScriptRunReport, ScriptStep, ScriptStepResult,
@@ -37,6 +37,10 @@ mod tests {
         TransformResetPayload, TransformSetRotationPayload, TransformSetScalePayload,
         TransformSetTranslationPayload,
     };
+    use crate::{
+        AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartPlacePayload,
+        PartResetPayload,
+    };
 
     type AttachmentState = (String, String, [f32; 3], [f32; 4], [f32; 3], Vec<Slot>);
     type BoneTransformTuple = ([f32; 3], [f32; 4], [f32; 3]);
@@ -66,6 +70,10 @@ mod tests {
         expression_blend_weight: f32,
         /// Stage 36 — editable vertex positions, indexed by vertex_index.
         mesh_positions: Vec<[f32; 3]>,
+        /// Rigid parts: name → current vertices.
+        parts: Vec<(String, Vec<[f32; 3]>)>,
+        part_clips: Vec<animation::PartClip>,
+        playing_part_clip: Option<String>,
     }
 
     type BoneFrameMap = HashMap<u32, ([f32; 3], [f32; 4], [f32; 3])>;
@@ -84,6 +92,8 @@ mod tests {
     struct MemoryRuntime {
         state: MemoryState,
         valid_assets: Vec<String>,
+        /// Parts as the file has them (what `part.reset` restores).
+        rest_parts: Vec<(String, Vec<[f32; 3]>)>,
     }
 
     impl MemoryRuntime {
@@ -867,6 +877,89 @@ mod tests {
                 );
             }
             ValidationResult::valid()
+        }
+
+        fn validate_part_place(&self, payload: &PartPlacePayload) -> ValidationResult {
+            let basics = payload.basic_validation();
+            if !basics.valid {
+                return basics;
+            }
+            if self
+                .state
+                .parts
+                .iter()
+                .any(|(name, _)| *name == payload.part)
+            {
+                ValidationResult::valid()
+            } else {
+                ValidationResult::error("UNKNOWN_PART", "unknown part")
+            }
+        }
+
+        fn part_place(&mut self, payload: &PartPlacePayload) -> Result<(), CommandError> {
+            let (_, vertices) = self
+                .state
+                .parts
+                .iter_mut()
+                .find(|(name, _)| *name == payload.part)
+                .ok_or_else(|| CommandError::Runtime("unknown part".into()))?;
+            crate::parts::place_part(vertices, None, payload);
+            Ok(())
+        }
+
+        fn validate_part_reset(&self, payload: &PartResetPayload) -> ValidationResult {
+            match &payload.part {
+                Some(part) if !self.rest_parts.iter().any(|(name, _)| name == part) => {
+                    ValidationResult::error("UNKNOWN_PART", "unknown part")
+                }
+                _ => ValidationResult::valid(),
+            }
+        }
+
+        fn part_reset(&mut self, payload: &PartResetPayload) -> Result<(), CommandError> {
+            for (name, rest) in &self.rest_parts {
+                if payload.part.as_ref().is_none_or(|p| p == name) {
+                    if let Some((_, current)) = self.state.parts.iter_mut().find(|(n, _)| n == name)
+                    {
+                        current.clone_from(rest);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn part_clip_ids(&self) -> Vec<String> {
+            self.state.part_clips.iter().map(|c| c.id.clone()).collect()
+        }
+
+        fn validate_animation_create_part_clip(
+            &self,
+            payload: &AnimationCreatePartClipPayload,
+            existing_ids: &[String],
+        ) -> ValidationResult {
+            let names: Vec<&str> = self.state.parts.iter().map(|(n, _)| n.as_str()).collect();
+            payload.validation(&names, existing_ids)
+        }
+
+        fn animation_create_part_clip(
+            &mut self,
+            payload: &AnimationCreatePartClipPayload,
+        ) -> Result<(), CommandError> {
+            let clip = payload.to_clip();
+            self.state.playing_part_clip = Some(clip.id.clone());
+            self.state.part_clips.push(clip);
+            Ok(())
+        }
+
+        fn animation_delete_part_clip(
+            &mut self,
+            payload: &AnimationDeletePartClipPayload,
+        ) -> Result<(), CommandError> {
+            self.state.part_clips.retain(|c| c.id != payload.clip_id);
+            if self.state.playing_part_clip.as_deref() == Some(payload.clip_id.as_str()) {
+                self.state.playing_part_clip = None;
+            }
+            Ok(())
         }
 
         fn mesh_sculpt_region(
@@ -2212,6 +2305,284 @@ mod tests {
         );
     }
 
+    // ── Rigid parts ─────────────────────────────────────────────────────────
+
+    fn helicopter_runtime() -> MemoryRuntime {
+        let parts = vec![
+            ("body".to_string(), vec![[-1.0, 0.0, -8.0], [1.0, 3.0, 2.0]]),
+            (
+                "blades_0".to_string(),
+                vec![[-5.0, 3.0, -0.2], [5.0, 3.6, 0.2]],
+            ),
+        ];
+        let mut runtime = MemoryRuntime {
+            rest_parts: parts.clone(),
+            ..MemoryRuntime::default()
+        };
+        runtime.state.parts = parts;
+        runtime
+    }
+
+    fn blades(runtime: &MemoryRuntime) -> Vec<[f32; 3]> {
+        runtime.state.parts[1].1.clone()
+    }
+
+    fn knock_down() -> CommandPayload {
+        CommandPayload::PartPlace(PartPlacePayload {
+            part: "blades_0".into(),
+            center: Some([0.0, 0.3, 0.0]),
+            rotation_degrees: Some([90.0, 0.0, 0.0]),
+            scale: None,
+        })
+    }
+
+    fn create_part_clip(name: &str) -> CommandPayload {
+        CommandPayload::AnimationCreatePartClip(
+            serde_json::from_value(serde_json::json!({
+                "name": name, "durationSeconds": 2.0, "looping": true,
+                "tracks": [ { "kind": "spin", "part": "blades_0", "axis": [0, 1, 0],
+                              "revolutionsPerSecond": 5.0 } ]
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn delete_part_clip(id: &str) -> CommandPayload {
+        CommandPayload::AnimationDeletePartClip(AnimationDeletePartClipPayload {
+            clip_id: id.into(),
+        })
+    }
+
+    fn script_of(payloads: Vec<CommandPayload>) -> CommandScript {
+        CommandScript {
+            script_version: 1,
+            name: "parts".into(),
+            description: String::new(),
+            stop_on_error: false,
+            commands: payloads
+                .into_iter()
+                .map(|payload| ScriptStep {
+                    name: payload.name(),
+                    payload,
+                    comment: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn part_place_edits_the_part_and_undoes() {
+        let mut runtime = helicopter_runtime();
+        let mut router = CommandRouter::default();
+        let rest = blades(&runtime);
+        router.execute(&mut runtime, env(knock_down())).unwrap();
+        let moved = blades(&runtime);
+        let center = crate::parts::bounds_center(&moved).unwrap();
+        assert!(center.abs_diff_eq(glam::Vec3::new(0.0, 0.3, 0.0), 1e-4));
+        assert_eq!(
+            runtime.state.parts[0].1, runtime.rest_parts[0].1,
+            "body untouched"
+        );
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryUndo))
+            .unwrap();
+        assert_eq!(blades(&runtime), rest);
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryRedo))
+            .unwrap();
+        assert_eq!(blades(&runtime), moved);
+    }
+
+    #[test]
+    fn part_place_rejects_unknown_parts_and_bad_values() {
+        let runtime = helicopter_runtime();
+        let router: CommandRouter<MemoryState> = CommandRouter::default();
+        let bad = |payload: PartPlacePayload| {
+            !router
+                .validate(&runtime, &env(CommandPayload::PartPlace(payload)))
+                .valid
+        };
+        let base = PartPlacePayload {
+            part: "blades_0".into(),
+            center: None,
+            rotation_degrees: None,
+            scale: Some(2.0),
+        };
+        assert!(!bad(base.clone()));
+        assert!(bad(PartPlacePayload {
+            part: "rotor".into(),
+            ..base.clone()
+        }));
+        assert!(bad(PartPlacePayload {
+            scale: Some(-1.0),
+            ..base.clone()
+        }));
+        assert!(bad(PartPlacePayload {
+            scale: None,
+            ..base
+        }));
+        // Unknown JSON keys are a parse error, not silently ignored.
+        let parsed: Result<CommandPayload, _> = serde_json::from_value(serde_json::json!({
+            "type": "part.place", "data": { "part": "blades_0", "position": [0, 1, 0] }
+        }));
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn part_reset_restores_the_file_placement() {
+        let mut runtime = helicopter_runtime();
+        let mut router = CommandRouter::default();
+        router.execute(&mut runtime, env(knock_down())).unwrap();
+        router
+            .execute(
+                &mut runtime,
+                env(CommandPayload::PartReset(PartResetPayload {
+                    part: Some("blades_0".into()),
+                })),
+            )
+            .unwrap();
+        assert_eq!(blades(&runtime), runtime.rest_parts[1].1);
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryUndo))
+            .unwrap();
+        assert_ne!(blades(&runtime), runtime.rest_parts[1].1);
+        assert!(
+            !router
+                .validate(
+                    &runtime,
+                    &env(CommandPayload::PartReset(PartResetPayload {
+                        part: Some("nope".into())
+                    }))
+                )
+                .valid
+        );
+    }
+
+    #[test]
+    fn part_clips_create_play_delete_and_undo() {
+        let mut runtime = helicopter_runtime();
+        let mut router = CommandRouter::default();
+        router
+            .execute(&mut runtime, env(create_part_clip("Flying")))
+            .unwrap();
+        assert_eq!(runtime.part_clip_ids(), vec!["part_clip_flying"]);
+        assert_eq!(
+            runtime.state.playing_part_clip.as_deref(),
+            Some("part_clip_flying")
+        );
+        // Same name again: rejected.
+        assert!(router
+            .execute(&mut runtime, env(create_part_clip("flying")))
+            .is_err());
+        router
+            .execute(&mut runtime, env(delete_part_clip("part_clip_flying")))
+            .unwrap();
+        assert!(runtime.state.part_clips.is_empty());
+        assert_eq!(runtime.state.playing_part_clip, None);
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryUndo))
+            .unwrap();
+        assert_eq!(runtime.part_clip_ids(), vec!["part_clip_flying"]);
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryUndo))
+            .unwrap();
+        assert!(runtime.state.part_clips.is_empty());
+        assert!(router
+            .execute(&mut runtime, env(delete_part_clip("part_clip_flying")))
+            .is_err());
+    }
+
+    #[test]
+    fn dry_run_batch_follows_earlier_steps() {
+        let runtime = helicopter_runtime();
+        let router: CommandRouter<MemoryState> = CommandRouter::default();
+        // Delete a clip that only an earlier step creates; then re-create it.
+        let report = router.dry_run_batch(
+            &runtime,
+            &script_of(vec![
+                knock_down(),
+                create_part_clip("Flying"),
+                delete_part_clip("part_clip_flying"),
+                create_part_clip("Flying"),
+            ]),
+        );
+        assert!(report.valid, "{report:#?}");
+        // Creating the same clip twice in one batch is caught.
+        let report = router.dry_run_batch(
+            &runtime,
+            &script_of(vec![create_part_clip("Flying"), create_part_clip("Flying")]),
+        );
+        assert!(!report.valid);
+        assert!(report.reports[0].valid);
+        assert!(!report.reports[1].valid);
+        // Nothing ran.
+        assert!(runtime.state.part_clips.is_empty());
+    }
+
+    #[test]
+    fn execute_group_is_one_undo_step() {
+        let mut runtime = helicopter_runtime();
+        let mut router = CommandRouter::default();
+        let rest = runtime.state.clone();
+        let ai = |payload| CommandEnvelope {
+            source: CommandSource::AiPrompt,
+            ..env(payload)
+        };
+        let commands = vec![
+            ai(knock_down()),
+            ai(create_part_clip("Flying")),
+            ai(create_part_clip("Forward")),
+        ];
+        let results = router
+            .execute_group(&mut runtime, "AI: fix and animate", commands)
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(runtime.state.part_clips.len(), 2);
+        assert_eq!(router.command_history().len(), 1);
+        let record = &router.command_history().command_history()[0];
+        assert_eq!(record.group.len(), 3);
+        let script = router.export_history_as_script(HistoryExportOptions::default());
+        assert_eq!(script.commands.len(), 3, "grouped steps stay scriptable");
+
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryUndo))
+            .unwrap();
+        assert_eq!(runtime.state, rest);
+        router
+            .execute(&mut runtime, env(CommandPayload::HistoryRedo))
+            .unwrap();
+        assert_eq!(runtime.state.part_clips.len(), 2);
+        assert_ne!(blades(&runtime), rest.parts[1].1);
+    }
+
+    #[test]
+    fn execute_group_rolls_back_on_failure() {
+        let mut runtime = helicopter_runtime();
+        let mut router = CommandRouter::default();
+        router
+            .execute(&mut runtime, env(create_part_clip("Earlier")))
+            .unwrap();
+        let before = runtime.state.clone();
+        let err = router
+            .execute_group(
+                &mut runtime,
+                "bad",
+                vec![
+                    env(knock_down()),
+                    env(create_part_clip("Flying")),
+                    env(delete_part_clip("part_clip_missing")),
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(err.0, 2);
+        assert_eq!(runtime.state, before);
+        assert_eq!(router.command_history().len(), 1, "only the earlier edit");
+        // History commands can't be grouped.
+        assert!(router
+            .execute_group(&mut runtime, "x", vec![env(CommandPayload::HistoryUndo)])
+            .is_err());
+    }
+
     #[test]
     fn project_validate_is_valid_for_non_empty_path() {
         use crate::ProjectValidatePayload;
@@ -2228,6 +2599,40 @@ mod tests {
             "project.validate with valid path should be valid"
         );
     }
+}
+
+/// Commands whose execution pushes one undo record.
+fn records_history(payload: &CommandPayload) -> bool {
+    !matches!(
+        payload,
+        CommandPayload::HistoryUndo
+            | CommandPayload::HistoryRedo
+            | CommandPayload::LegacyUndoable { .. }
+            | CommandPayload::EditorSetMode(_)
+            | CommandPayload::AnimationSetActiveClip(_)
+            | CommandPayload::ProjectNew(_)
+            | CommandPayload::ProjectOpen(_)
+            | CommandPayload::ProjectSave(_)
+            | CommandPayload::ProjectSaveAs(_)
+            | CommandPayload::ProjectClose(_)
+            | CommandPayload::ProjectValidate(_)
+    )
+}
+
+/// Commands that may run inside [`CommandRouter::execute_group`].
+fn groupable(payload: &CommandPayload) -> bool {
+    !matches!(
+        payload,
+        CommandPayload::HistoryUndo
+            | CommandPayload::HistoryRedo
+            | CommandPayload::LegacyUndoable { .. }
+            | CommandPayload::ProjectNew(_)
+            | CommandPayload::ProjectOpen(_)
+            | CommandPayload::ProjectSave(_)
+            | CommandPayload::ProjectSaveAs(_)
+            | CommandPayload::ProjectClose(_)
+            | CommandPayload::ProjectValidate(_)
+    )
 }
 
 impl<S> Default for CommandRouter<S> {
@@ -2327,6 +2732,14 @@ impl<S: Clone> CommandRouter<S> {
             CommandPayload::MeshSculptRegion(payload) => {
                 runtime.validate_mesh_sculpt_region(payload)
             }
+            CommandPayload::PartPlace(payload) => runtime.validate_part_place(payload),
+            CommandPayload::PartReset(payload) => runtime.validate_part_reset(payload),
+            CommandPayload::AnimationCreatePartClip(payload) => {
+                runtime.validate_animation_create_part_clip(payload, &runtime.part_clip_ids())
+            }
+            CommandPayload::AnimationDeletePartClip(payload) => {
+                runtime.validate_animation_delete_part_clip(payload, &runtime.part_clip_ids())
+            }
             CommandPayload::ProjectNew(payload) => runtime.validate_project_new(payload),
             CommandPayload::ProjectOpen(payload) => runtime.validate_project_open(payload),
             CommandPayload::ProjectSave(payload) => runtime.validate_project_save(payload),
@@ -2386,10 +2799,20 @@ impl<S: Clone> CommandRouter<S> {
         let mut error_count = 0usize;
         let mut fatal_count = 0usize;
         let mut first_fatal_index = None;
+        // Steps that depend on earlier ones (delete a clip created above) are
+        // judged against the state the earlier steps would leave.
+        let mut context = BatchContext::new(runtime);
 
         for (i, step) in script.commands.iter().enumerate() {
             let env = step_to_envelope(step, i, "dry-run");
-            let report = self.dry_run(runtime, &env);
+            let report = if env.name == env.payload.name() {
+                context.dry_run(runtime, &env.payload)
+            } else {
+                self.dry_run(runtime, &env)
+            };
+            if report.valid {
+                context.record(&env.payload);
+            }
             if report.has_fatal() {
                 fatal_count += 1;
                 if first_fatal_index.is_none() {
@@ -2588,6 +3011,14 @@ impl<S: Clone> CommandRouter<S> {
                     CommandPayload::MeshSculptRegion(payload) => {
                         runtime.mesh_sculpt_region(payload)?
                     }
+                    CommandPayload::PartPlace(payload) => runtime.part_place(payload)?,
+                    CommandPayload::PartReset(payload) => runtime.part_reset(payload)?,
+                    CommandPayload::AnimationCreatePartClip(payload) => {
+                        runtime.animation_create_part_clip(payload)?
+                    }
+                    CommandPayload::AnimationDeletePartClip(payload) => {
+                        runtime.animation_delete_part_clip(payload)?
+                    }
                     CommandPayload::EditorSetMode(_)
                     | CommandPayload::AnimationSetActiveClip(_)
                     | CommandPayload::ProjectNew(_)
@@ -2609,6 +3040,7 @@ impl<S: Clone> CommandRouter<S> {
                     command: command.clone(),
                     before,
                     after,
+                    group: Vec::new(),
                 });
                 Ok(CommandResult::new(
                     &command,
@@ -2618,6 +3050,80 @@ impl<S: Clone> CommandRouter<S> {
                 ))
             }
         }
+    }
+
+    /// Execute `commands` as ONE undo step, all or nothing: if a step fails,
+    /// the runtime is restored to its state before the first step, nothing is
+    /// recorded, and the error comes back with the failing step's index.
+    ///
+    /// History, undo/redo and project commands can't be grouped.
+    pub fn execute_group<R>(
+        &mut self,
+        runtime: &mut R,
+        label: &str,
+        commands: Vec<CommandEnvelope>,
+    ) -> Result<Vec<CommandResult>, (usize, CommandError)>
+    where
+        R: CommandRuntime<Snapshot = S>,
+    {
+        if let Some(index) = commands.iter().position(|c| !groupable(&c.payload)) {
+            return Err((
+                index,
+                CommandError::Unsupported(format!(
+                    "{} can't be part of a grouped edit",
+                    commands[index].name.as_str()
+                )),
+            ));
+        }
+        let before = runtime.snapshot();
+        let mut recorded = 0usize;
+        let mut results = Vec::with_capacity(commands.len());
+        let first = commands.first().cloned();
+        for (index, command) in commands.into_iter().enumerate() {
+            let undoable = records_history(&command.payload);
+            match self.execute(runtime, command) {
+                Ok(result) => {
+                    recorded += usize::from(undoable);
+                    results.push(result);
+                }
+                Err(err) => {
+                    for _ in 0..recorded {
+                        self.history.pop_undo();
+                    }
+                    if let Err(restore) = runtime.restore_snapshot(&before) {
+                        return Err((index, restore));
+                    }
+                    return Err((index, err));
+                }
+            }
+        }
+        if recorded > 1 {
+            let mut records: Vec<UndoRecord<S>> = (0..recorded)
+                .filter_map(|_| self.history.pop_undo())
+                .collect();
+            records.reverse();
+            let first = first.expect("a group with records has a first command");
+            let group: Vec<CommandEnvelope> = records.iter().map(|r| r.command.clone()).collect();
+            let last_after = records.pop().map(|r| r.after);
+            let first_before = records.into_iter().next().map(|r| r.before);
+            let after = last_after.unwrap_or_else(|| runtime.snapshot());
+            self.history.push(UndoRecord {
+                command: CommandEnvelope {
+                    id: format!("{}_group", first.id),
+                    version: 1,
+                    name: CommandName::LegacyUndoable,
+                    timestamp: first.timestamp.clone(),
+                    source: first.source,
+                    payload: CommandPayload::LegacyUndoable {
+                        label: label.to_string(),
+                    },
+                },
+                before: first_before.unwrap_or(before),
+                after,
+                group,
+            });
+        }
+        Ok(results)
     }
 
     pub fn execute_batch<R>(
@@ -2718,10 +3224,17 @@ impl<S: Clone> CommandRouter<S> {
             .history
             .command_history()
             .iter()
-            .filter(|r| is_scriptable(r.command.name) && is_scriptable_source(r.command.source))
+            .flat_map(|r| {
+                if r.group.is_empty() {
+                    std::slice::from_ref(&r.command)
+                } else {
+                    r.group.as_slice()
+                }
+            })
+            .filter(|c| is_scriptable(c.name) && is_scriptable_source(c.source))
             .map(|r| ScriptStep {
-                name: r.command.name,
-                payload: r.command.payload.clone(),
+                name: r.name,
+                payload: r.payload.clone(),
                 comment: None,
             })
             .collect();
@@ -2806,6 +3319,7 @@ impl<S: Clone> CommandRouter<S> {
             command,
             before,
             after,
+            group: Vec::new(),
         });
         Ok(())
     }

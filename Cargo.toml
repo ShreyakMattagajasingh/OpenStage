@@ -13,6 +13,7 @@ members = [
     "crates/ui",
     "crates/export",
     "crates/qa",
+    "crates/chatgpt",
 ]
 
 [workspace.package]
@@ -70,6 +71,7 @@ animation   = { path = "crates/animation" }
 assets      = { path = "crates/assets" }
 ui          = { path = "crates/ui" }
 export      = { path = "crates/export" }
+chatgpt     = { path = "crates/chatgpt" }
 
 [profile.dev]
 opt-level = 1            # shaders/wgpu validation are unbearable at 0

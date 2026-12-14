@@ -1,0 +1,31 @@
+[package]
+name = "chatgpt"
+description = "Sign in with ChatGPT (plan usage for locally run apps): OAuth PKCE sign-in, protected token storage, Responses API streaming."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }
+ureq       = "2"
+url        = "2"
+base64     = "0.22"
+ring       = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Test-only: generate a throwaway RSA key at test time to sign mock ID tokens.
+rsa  = { version = "0.9", features = ["sha2"] }
+rand = "0.8"

@@ -5,7 +5,10 @@
 //! input handling, overlay rendering, command dispatch) lives outside.
 //!
 
-use glam::{Mat4, Vec4};
+use std::collections::BTreeMap;
+
+use glam::{EulerRot, Mat4, Quat, Vec4};
+use serde::{Deserialize, Serialize};
 
 // ── Chunk 1 — Screen-space projection ─────────────────────────────────────────
 
@@ -249,15 +252,83 @@ pub struct EditableMesh {
     pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     pub selected_vertex: Option<u32>,
+    /// Model-space normals parallel to `positions`, kept so rotating a part
+    /// (`part.place`) also turns its shading. Empty when the model has none
+    /// to track (generated meshes, the placeholder).
+    pub normals: Vec<[f32; 3]>,
+    /// How each placed part sits relative to the file, accumulated over
+    /// `part.place` edits (shown in the Parts panel). Absent = as loaded.
+    pub part_placements: BTreeMap<String, PartPlacement>,
+}
+
+/// Accumulated rotation and uniform scale of a part since it was loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartPlacement {
+    /// Unit quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    pub scale: f32,
+}
+
+impl Default for PartPlacement {
+    fn default() -> Self {
+        Self {
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        }
+    }
+}
+
+impl PartPlacement {
+    /// Compose a further rotation / scale on top of this placement.
+    pub fn then(self, rotation: Quat, scale: f32) -> Self {
+        let combined = (rotation * Quat::from_array(self.rotation)).normalize();
+        Self {
+            rotation: combined.to_array(),
+            scale: self.scale * scale,
+        }
+    }
+
+    /// Rotation as `[x, y, z]` degrees in the `Ry * Rx * Rz` order used by
+    /// `part.place` and part clips.
+    pub fn euler_degrees(&self) -> [f32; 3] {
+        let (y, x, z) = Quat::from_array(self.rotation).to_euler(EulerRot::YXZ);
+        let tidy = |v: f32| {
+            let d = v.to_degrees();
+            if d.abs() < 1e-3 {
+                0.0
+            } else {
+                d
+            }
+        };
+        [tidy(x), tidy(y), tidy(z)]
+    }
+
+    pub fn is_identity(&self) -> bool {
+        Quat::from_array(self.rotation).abs_diff_eq(Quat::IDENTITY, 1e-6)
+            && (self.scale - 1.0).abs() < 1e-6
+    }
 }
 
 impl EditableMesh {
     /// Replace the geometry (e.g. when a new asset loads). Always clears the
     /// current selection, since vertex indices are not stable across meshes.
+    /// Normals and part placements are cleared too; see [`Self::set_normals`].
     pub fn set_geometry(&mut self, positions: Vec<[f32; 3]>, indices: Vec<u32>) {
         self.positions = positions;
         self.indices = indices;
         self.selected_vertex = None;
+        self.normals.clear();
+        self.part_placements.clear();
+    }
+
+    /// Track normals (ignored unless there is one per vertex).
+    pub fn set_normals(&mut self, normals: Vec<[f32; 3]>) {
+        if normals.len() == self.positions.len() {
+            self.normals = normals;
+        } else {
+            self.normals.clear();
+        }
     }
 
     /// Move a single vertex to a new position. Returns `false` (no-op) if the
@@ -767,5 +838,38 @@ mod tests {
             "off-screen point should land outside the horizontal viewport, got x={}",
             result[0]
         );
+    }
+
+    #[test]
+    fn part_placement_accumulates_and_reports_euler_degrees() {
+        let rx = animation::part_clip::euler_degrees_to_quat(glam::Vec3::new(90.0, 0.0, 0.0));
+        let placed = PartPlacement::default().then(rx, 0.5);
+        let e = placed.euler_degrees();
+        assert!(
+            (e[0] - 90.0).abs() < 1e-3 && e[1].abs() < 1e-3 && e[2].abs() < 1e-3,
+            "{e:?}"
+        );
+        assert_eq!(placed.scale, 0.5);
+        let back = placed.then(rx.inverse(), 2.0);
+        assert!(back.is_identity());
+        let yaw = animation::part_clip::euler_degrees_to_quat(glam::Vec3::new(10.0, 30.0, -20.0));
+        let e = PartPlacement::default().then(yaw, 1.0).euler_degrees();
+        assert!(
+            (e[0] - 10.0).abs() < 1e-3 && (e[1] - 30.0).abs() < 1e-3 && (e[2] + 20.0).abs() < 1e-3,
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn set_geometry_clears_normals_and_placements() {
+        let mut mesh = EditableMesh::default();
+        mesh.set_geometry(vec![[0.0; 3]; 2], vec![0, 1, 0]);
+        mesh.set_normals(vec![[0.0, 1.0, 0.0]; 3]);
+        assert!(mesh.normals.is_empty(), "wrong length ignored");
+        mesh.set_normals(vec![[0.0, 1.0, 0.0]; 2]);
+        mesh.part_placements
+            .insert("a".into(), PartPlacement::default());
+        mesh.set_geometry(vec![[0.0; 3]; 2], vec![0, 1, 0]);
+        assert!(mesh.normals.is_empty() && mesh.part_placements.is_empty());
     }
 }

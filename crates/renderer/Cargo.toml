@@ -20,3 +20,6 @@ anyhow   = { workspace = true }
 gltf     = { workspace = true }
 image    = { workspace = true }
 image-compare = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

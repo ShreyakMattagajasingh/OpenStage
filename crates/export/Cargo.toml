@@ -7,7 +7,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+animation  = { workspace = true }
+glam       = { workspace = true }
 thiserror  = { workspace = true }
 serde_json = { workspace = true }
 tracing    = { workspace = true }
 image      = { workspace = true }
+
+[dev-dependencies]
+renderer = { workspace = true }
+gltf     = { workspace = true }

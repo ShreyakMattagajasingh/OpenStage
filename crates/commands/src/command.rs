@@ -2,6 +2,11 @@ use avatar::Slot;
 use serde::{Deserialize, Serialize};
 use ui::EditorMode;
 
+use crate::parts::{
+    AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartPlacePayload,
+    PartResetPayload,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandSource {
@@ -77,6 +82,14 @@ pub enum CommandName {
     MeshGenerate,
     #[serde(rename = "mesh.sculpt_region")]
     MeshSculptRegion,
+    #[serde(rename = "part.place")]
+    PartPlace,
+    #[serde(rename = "part.reset")]
+    PartReset,
+    #[serde(rename = "animation.create_part_clip")]
+    AnimationCreatePartClip,
+    #[serde(rename = "animation.delete_part_clip")]
+    AnimationDeletePartClip,
     #[serde(rename = "history.undo")]
     HistoryUndo,
     #[serde(rename = "history.redo")]
@@ -131,6 +144,10 @@ impl CommandName {
             Self::MeshMoveVertices => "mesh.move_vertices",
             Self::MeshGenerate => "mesh.generate",
             Self::MeshSculptRegion => "mesh.sculpt_region",
+            Self::PartPlace => "part.place",
+            Self::PartReset => "part.reset",
+            Self::AnimationCreatePartClip => "animation.create_part_clip",
+            Self::AnimationDeletePartClip => "animation.delete_part_clip",
             Self::HistoryUndo => "history.undo",
             Self::HistoryRedo => "history.redo",
             Self::LegacyUndoable => "legacy.undoable",
@@ -247,6 +264,14 @@ pub enum CommandPayload {
     MeshGenerate(MeshGeneratePayload),
     #[serde(rename = "mesh.sculpt_region")]
     MeshSculptRegion(MeshSculptRegionPayload),
+    #[serde(rename = "part.place")]
+    PartPlace(PartPlacePayload),
+    #[serde(rename = "part.reset")]
+    PartReset(PartResetPayload),
+    #[serde(rename = "animation.create_part_clip")]
+    AnimationCreatePartClip(AnimationCreatePartClipPayload),
+    #[serde(rename = "animation.delete_part_clip")]
+    AnimationDeletePartClip(AnimationDeletePartClipPayload),
     #[serde(rename = "history.undo")]
     HistoryUndo,
     #[serde(rename = "history.redo")]
@@ -301,6 +326,10 @@ impl CommandPayload {
             Self::MeshMoveVertices(_) => CommandName::MeshMoveVertices,
             Self::MeshGenerate(_) => CommandName::MeshGenerate,
             Self::MeshSculptRegion(_) => CommandName::MeshSculptRegion,
+            Self::PartPlace(_) => CommandName::PartPlace,
+            Self::PartReset(_) => CommandName::PartReset,
+            Self::AnimationCreatePartClip(_) => CommandName::AnimationCreatePartClip,
+            Self::AnimationDeletePartClip(_) => CommandName::AnimationDeletePartClip,
             Self::HistoryUndo => CommandName::HistoryUndo,
             Self::HistoryRedo => CommandName::HistoryRedo,
             Self::LegacyUndoable { .. } => CommandName::LegacyUndoable,

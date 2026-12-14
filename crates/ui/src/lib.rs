@@ -1,6 +1,10 @@
 //! UI crate. Pure egui — no rendering backend assumptions; the desktop app
 //! wires this into `egui-wgpu`.
+//!
+//! The app calls [`draw_editor`] once per frame and draws the 3D scene in
+//! the viewport rect it returns.
 
+mod assistant;
 pub mod clip_gallery;
 pub mod components;
 pub mod editor;
@@ -11,8 +15,10 @@ pub mod gallery;
 pub mod icons;
 pub mod inspector;
 pub mod layout;
+pub mod left_panel;
 pub mod modes;
 pub mod pose_gallery;
+pub mod shell;
 pub mod skeleton_tree;
 pub mod theme;
 pub mod timeline_widget;
@@ -28,13 +34,15 @@ pub use inspector::{
     InspectorObjectRow, InspectorSkeleton, InspectorStatus,
 };
 pub use layout::{
-    asset_categories_for, draw_inspector_panel, draw_mode_bar, draw_side_panel,
-    AiProposalCommandRow, AssetSearchDisplayRow, EditorCategory, EquippedSlotRow,
-    SavedCharacterRow, ScriptRunStepRow, SidePanelAction, SidePanelStatus, INSPECTOR_PANEL_WIDTH,
-    MODE_BAR_HEIGHT, RESERVED_PANEL_WIDTH, SIDE_PANEL_WIDTH,
+    asset_categories_for, AiProposalCommandRow, AssetSearchDisplayRow, EditorCategory,
+    EquippedSlotRow, PartClipRow, PartRow, SavedCharacterRow, ScriptRunStepRow, SidePanelAction,
+    SidePanelStatus, INSPECTOR_PANEL_WIDTH, MODE_BAR_HEIGHT, RESERVED_PANEL_WIDTH,
+    SIDE_PANEL_WIDTH,
 };
+pub use left_panel::draw_side_panel;
 pub use modes::{mode_layout, EditorMode, LeftSection, ModeLayout};
 pub use pose_gallery::{build_pose_gallery, PoseGalleryRow};
+pub use shell::{draw_editor, EditorFrame};
 pub use skeleton_tree::{build_skeleton_tree, SkeletonTreeNode};
 pub use timeline_widget::{build_timeline, TimelineInput, TimelineTrack};
 pub use tools::{AxisConstraint, EditorTool, ToolState};

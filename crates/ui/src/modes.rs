@@ -56,12 +56,12 @@ impl EditorMode {
     pub fn icon(self) -> &'static str {
         match self {
             Self::Character => icons::USER_CIRCLE,
-            Self::Customize => icons::PALETTE,
-            Self::Object => icons::CUBE,
-            Self::MeshEdit => icons::CUBE,
-            Self::Rig => icons::SPARKLE,
-            Self::Pose => icons::USER,
-            Self::Animation => icons::SLIDERS,
+            Self::Customize => icons::SLIDERS,
+            Self::Object => icons::ARROWS_OUT_CARDINAL,
+            Self::MeshEdit => icons::POLYGON,
+            Self::Rig => icons::BONE,
+            Self::Pose => icons::PERSON_SIMPLE_RUN,
+            Self::Animation => icons::FILM,
             Self::Expression => icons::SMILEY,
             Self::Material => icons::PALETTE,
             Self::Asset => icons::IMAGE,
@@ -86,6 +86,32 @@ impl EditorMode {
                 | Self::Export
                 | Self::Ai
         )
+    }
+
+    /// Modes shown as tabs in the top bar. The rest sit in its "More" menu,
+    /// so the bar fits at every window width.
+    pub const PRIMARY: [Self; 4] = [Self::Character, Self::MeshEdit, Self::Animation, Self::Ai];
+
+    pub fn is_primary(self) -> bool {
+        Self::PRIMARY.contains(&self)
+    }
+
+    /// One-line description, shown as the mode tab's tooltip.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Character => "Pick a body and parts, place parts, save characters",
+            Self::Customize => "Equipped items, colours and expression",
+            Self::Object => "Transform objects and parts of the model",
+            Self::MeshEdit => "Sculpt vertices and place the model's parts",
+            Self::Rig => "Inspect the skeleton and attachment points",
+            Self::Pose => "Save and apply bone poses",
+            Self::Animation => "Play part animations and author bone clips",
+            Self::Expression => "Face expression presets",
+            Self::Material => "Slot colours and materials",
+            Self::Asset => "Search and load assets",
+            Self::Export => "Export PNG, GIF and GLB",
+            Self::Ai => "Ask the assistant to fix or animate the model",
+        }
     }
 
     /// Stage a mode is slated to arrive in, when it is not yet implemented.
@@ -122,6 +148,10 @@ pub enum LeftSection {
     ProjectPanel,
     AiChat,
     MeshEditPanel,
+    /// Rigid parts of the loaded model: select, place, reset.
+    Parts,
+    /// Part animation clips (play / stop / delete).
+    PartClips,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,15 +168,21 @@ impl ModeLayout {
     }
 }
 
+// Sections are drawn in list order. `AiChat` is not a left-panel section any
+// more (the assistant is the right-hand panel, available in every mode); in a
+// mode's list it means "open the assistant when entering this mode".
+
 const CHARACTER_SECTIONS: &[LeftSection] = &[
     LeftSection::Categories,
     LeftSection::AssetList,
-    LeftSection::Equipped,
-    LeftSection::Gallery,
     LeftSection::Model,
-    LeftSection::Export,
+    LeftSection::Parts,
+    LeftSection::PartClips,
+    LeftSection::Equipped,
     LeftSection::Animation,
     LeftSection::Expression,
+    LeftSection::Gallery,
+    LeftSection::Export,
     LeftSection::Skinning,
     LeftSection::Diagnostics,
 ];
@@ -166,6 +202,8 @@ const CUSTOMIZE_SECTIONS: &[LeftSection] = &[
 
 const OBJECT_SECTIONS: &[LeftSection] = &[
     LeftSection::Model,
+    LeftSection::Parts,
+    LeftSection::PartClips,
     LeftSection::Equipped,
     LeftSection::Skinning,
     LeftSection::Diagnostics,
@@ -173,9 +211,11 @@ const OBJECT_SECTIONS: &[LeftSection] = &[
 
 const MESH_EDIT_SECTIONS: &[LeftSection] = &[
     LeftSection::MeshEditPanel,
+    LeftSection::Parts,
+    LeftSection::PartClips,
+    LeftSection::Model,
     LeftSection::ProjectPanel,
     LeftSection::Export,
-    LeftSection::Model,
     LeftSection::Diagnostics,
 ];
 
@@ -193,6 +233,7 @@ const POSE_SECTIONS: &[LeftSection] = &[
 ];
 
 const ANIMATION_SECTIONS: &[LeftSection] = &[
+    LeftSection::PartClips,
     LeftSection::ClipGallery,
     LeftSection::ClipTimeline,
     LeftSection::Animation,
@@ -223,7 +264,10 @@ const ASSET_SECTIONS: &[LeftSection] = &[
 
 const AI_SECTIONS: &[LeftSection] = &[
     LeftSection::AiChat,
+    LeftSection::Parts,
+    LeftSection::PartClips,
     LeftSection::ProjectPanel,
+    LeftSection::Export,
     LeftSection::ScriptPanel,
     LeftSection::Model,
     LeftSection::Diagnostics,
@@ -276,6 +320,38 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), EditorMode::ALL.len());
+    }
+
+    #[test]
+    fn ai_and_mesh_edit_show_parts_and_export() {
+        for mode in [EditorMode::Ai, EditorMode::MeshEdit] {
+            let layout = mode_layout(mode);
+            assert!(layout.has_section(LeftSection::Parts), "{mode:?}");
+            assert!(layout.has_section(LeftSection::Export), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn part_clips_are_reachable_where_parts_are() {
+        for mode in EditorMode::ALL {
+            let layout = mode_layout(mode);
+            if layout.has_section(LeftSection::Parts) {
+                assert!(layout.has_section(LeftSection::PartClips), "{mode:?}");
+            }
+        }
+        assert!(mode_layout(EditorMode::Character).has_section(LeftSection::Parts));
+        assert!(mode_layout(EditorMode::Animation).has_section(LeftSection::PartClips));
+    }
+
+    #[test]
+    fn primary_modes_are_few_and_include_ai() {
+        assert!(EditorMode::PRIMARY.len() <= 5);
+        assert!(EditorMode::Ai.is_primary());
+        assert!(EditorMode::Character.is_primary());
+        assert!(!EditorMode::Rig.is_primary());
+        for mode in EditorMode::ALL {
+            assert!(!mode.description().is_empty());
+        }
     }
 
     #[test]

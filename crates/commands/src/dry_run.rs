@@ -123,6 +123,61 @@ impl DryRunBatchReport {
     }
 }
 
+/// What earlier steps of a dry-run batch would have changed, for the steps
+/// whose validity depends on it. Without this, `animation.delete_part_clip`
+/// of a clip created two steps earlier would be rejected because the clip
+/// does not exist *yet*.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchContext {
+    /// Part clips that exist after the steps recorded so far.
+    pub part_clip_ids: Vec<String>,
+}
+
+impl BatchContext {
+    /// Start from the runtime's current state.
+    pub fn new<R: crate::CommandRuntime>(runtime: &R) -> Self {
+        Self {
+            part_clip_ids: runtime.part_clip_ids(),
+        }
+    }
+
+    /// Dry-run `payload` as if every step recorded so far had run.
+    pub fn dry_run<R: crate::CommandRuntime>(
+        &self,
+        runtime: &R,
+        payload: &crate::CommandPayload,
+    ) -> DryRunReport {
+        use crate::CommandPayload;
+        let validation = match payload {
+            CommandPayload::AnimationCreatePartClip(p) => {
+                runtime.validate_animation_create_part_clip(p, &self.part_clip_ids)
+            }
+            CommandPayload::AnimationDeletePartClip(p) => {
+                runtime.validate_animation_delete_part_clip(p, &self.part_clip_ids)
+            }
+            _ => return runtime.build_dry_run_report(payload),
+        };
+        let changes = if validation.valid {
+            runtime.preview_command_payload(payload)
+        } else {
+            Vec::new()
+        };
+        DryRunReport::from_validation(payload.name().as_str(), validation, changes)
+    }
+
+    /// Record the effect of a step that passed its dry-run.
+    pub fn record(&mut self, payload: &crate::CommandPayload) {
+        use crate::CommandPayload;
+        match payload {
+            CommandPayload::AnimationCreatePartClip(p) => self.part_clip_ids.push(p.clip_id()),
+            CommandPayload::AnimationDeletePartClip(p) => {
+                self.part_clip_ids.retain(|id| *id != p.clip_id)
+            }
+            _ => {}
+        }
+    }
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

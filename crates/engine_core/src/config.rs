@@ -44,9 +44,13 @@ pub struct EditorConfig {
     /// Stage 30: recently opened project paths (most-recent first, capped at 10).
     #[serde(default)]
     pub recent_projects: Vec<PathBuf>,
-    /// Stage 31: model name override (empty = use the default).
+    /// ChatGPT model slug picked in the AI panel (empty = the account's
+    /// default). Ignored when the signed-in account doesn't list it.
     #[serde(default)]
     pub ai_model: String,
+    /// The one-time "You're using your ChatGPT plan" notice was dismissed.
+    #[serde(default)]
+    pub chatgpt_plan_notice_shown: bool,
 }
 
 impl Default for Config {
@@ -75,6 +79,7 @@ impl Default for Config {
                 last_mode: EditorMode::Character,
                 recent_projects: Vec::new(),
                 ai_model: String::new(),
+                chatgpt_plan_notice_shown: false,
             },
         }
     }
@@ -128,6 +133,7 @@ impl Config {
                                 last_mode: EditorMode::Character,
                                 recent_projects: Vec::new(),
                                 ai_model: String::new(),
+                                chatgpt_plan_notice_shown: false,
                             },
                         }
                     }
@@ -188,6 +194,7 @@ mod tests {
                 last_mode: EditorMode::Material,
                 recent_projects: Vec::new(),
                 ai_model: String::new(),
+                chatgpt_plan_notice_shown: false,
             },
             ..Config::default()
         };

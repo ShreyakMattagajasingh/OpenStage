@@ -33,3 +33,6 @@ Cargo.lock.bak
 *.pfx
 *.cer
 *.snk
+
+# ChatGPT sign-in session (never commit)
+user_data/chatgpt/

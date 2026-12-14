@@ -1,3 +1,7 @@
+use crate::parts::{
+    AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartPlacePayload,
+    PartResetPayload,
+};
 use crate::{
     dry_run::{DryRunReport, PredictedChange},
     AnimationCreateClipPayload, AnimationDeleteClipPayload, AnimationDeleteKeyframePayload,
@@ -96,6 +100,14 @@ pub trait CommandRuntime {
             CommandPayload::MeshMoveVertices(p) => self.validate_mesh_move_vertices(p),
             CommandPayload::MeshGenerate(p) => self.validate_mesh_generate(p),
             CommandPayload::MeshSculptRegion(p) => self.validate_mesh_sculpt_region(p),
+            CommandPayload::PartPlace(p) => self.validate_part_place(p),
+            CommandPayload::PartReset(p) => self.validate_part_reset(p),
+            CommandPayload::AnimationCreatePartClip(p) => {
+                self.validate_animation_create_part_clip(p, &self.part_clip_ids())
+            }
+            CommandPayload::AnimationDeletePartClip(p) => {
+                self.validate_animation_delete_part_clip(p, &self.part_clip_ids())
+            }
             CommandPayload::ProjectNew(p) => self.validate_project_new(p),
             CommandPayload::ProjectOpen(p) => self.validate_project_open(p),
             CommandPayload::ProjectSave(p) => self.validate_project_save(p),
@@ -323,6 +335,60 @@ pub trait CommandRuntime {
     fn mesh_sculpt_region(
         &mut self,
         _payload: &MeshSculptRegionPayload,
+    ) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    // ── Rigid parts ─────────────────────────────────────────────────────────
+    // Defaults model no parts; runtimes with a part-aware model override them.
+
+    /// Move / rotate / scale one part of the loaded model (vertex edit).
+    fn validate_part_place(&self, payload: &PartPlacePayload) -> ValidationResult {
+        payload.basic_validation()
+    }
+    fn part_place(&mut self, _payload: &PartPlacePayload) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// Put one part (or all) back where the file has it.
+    fn validate_part_reset(&self, _payload: &PartResetPayload) -> ValidationResult {
+        ValidationResult::valid()
+    }
+    fn part_reset(&mut self, _payload: &PartResetPayload) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// Ids of the part clips that exist now.
+    fn part_clip_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// `existing_ids` are the part clips that will exist when this step runs
+    /// (the current ones, or as left by earlier steps of a dry-run batch).
+    fn validate_animation_create_part_clip(
+        &self,
+        payload: &AnimationCreatePartClipPayload,
+        existing_ids: &[String],
+    ) -> ValidationResult {
+        payload.validation(&[], existing_ids)
+    }
+    fn animation_create_part_clip(
+        &mut self,
+        _payload: &AnimationCreatePartClipPayload,
+    ) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    fn validate_animation_delete_part_clip(
+        &self,
+        payload: &AnimationDeletePartClipPayload,
+        existing_ids: &[String],
+    ) -> ValidationResult {
+        payload.validation(existing_ids)
+    }
+    fn animation_delete_part_clip(
+        &mut self,
+        _payload: &AnimationDeletePartClipPayload,
     ) -> Result<(), CommandError> {
         Ok(())
     }

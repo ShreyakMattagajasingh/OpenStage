@@ -5,6 +5,9 @@ pub struct UndoRecord<S> {
     pub command: CommandEnvelope,
     pub before: S,
     pub after: S,
+    /// For a grouped edit (`CommandRouter::execute_group`): the commands it
+    /// ran, in order. Empty for a single command.
+    pub group: Vec<CommandEnvelope>,
 }
 
 #[derive(Debug, Clone)]

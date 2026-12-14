@@ -123,6 +123,55 @@ static COMMAND_SPECS: &[(&str, &[CommandSpec])] = &[
         }],
     ),
     (
+        "PARTS",
+        &[
+            CommandSpec {
+                name: "part.place",
+                description: "Move / rotate / uniformly scale ONE rigid part of the loaded model \
+                              (edits its vertices; undoable). Use it to put a misplaced part back.",
+                payload_example: r#"{"part": "<part name>", "center": [0.0, 3.3, -0.7], "rotationDegrees": [90, 0, 0], "scale": 1.0}"#,
+                constraints: Some(
+                    "JSON schema: {\"type\":\"object\",\"required\":[\"part\"],\
+                     \"additionalProperties\":false,\"properties\":{\
+                     \"part\":{\"type\":\"string\"},\
+                     \"center\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\
+                     \"rotationDegrees\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\
+                     \"scale\":{\"type\":\"number\",\"minimum\":0.01,\"maximum\":100}}}\n\
+                     \x20     Give at least one of center / rotationDegrees / scale. Order of operations: \
+                     rotate by rotationDegrees ([x, y, z] degrees, composed Ry·Rx·Rz) and scale \
+                     about the part's CURRENT bounding-box centre — relative to how it sits NOW — \
+                     then move it so its bounding-box centre lands exactly on center (model space).",
+                ),
+            },
+            CommandSpec {
+                name: "animation.create_part_clip",
+                description: "Create a rigid-part motion clip (spin a rotor, move the whole model) \
+                              and start playing it. Undoable; saved with the project; exported to GLB.",
+                payload_example: r#"{"name": "Flying", "durationSeconds": 2.0, "looping": true, "tracks": [{"kind": "spin", "part": "<part>", "axis": [0, 1, 0], "revolutionsPerSecond": 4.0}, {"kind": "translate", "part": null, "keys": [{"time": 0.0, "offset": [0, 0, 0]}, {"time": 2.0, "offset": [0, 0, 2.5]}]}, {"kind": "rotate", "part": null, "keys": [{"time": 0.0, "eulerDegrees": [0, 0, 0]}, {"time": 2.0, "eulerDegrees": [5, 0, 0]}]}]}"#,
+                constraints: Some(
+                    "JSON schema: {\"type\":\"object\",\"required\":[\"name\",\"durationSeconds\",\"tracks\"],\
+                     \"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"},\
+                     \"durationSeconds\":{\"type\":\"number\",\"exclusiveMinimum\":0},\
+                     \"looping\":{\"type\":\"boolean\"},\"tracks\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"oneOf\":[\
+                     {\"required\":[\"kind\",\"axis\",\"revolutionsPerSecond\"],\"properties\":{\"kind\":{\"const\":\"spin\"},\"part\":{\"type\":[\"string\",\"null\"]},\"axis\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"revolutionsPerSecond\":{\"type\":\"number\"}}},\
+                     {\"required\":[\"kind\",\"keys\"],\"properties\":{\"kind\":{\"const\":\"translate\"},\"part\":{\"type\":[\"string\",\"null\"]},\"keys\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"required\":[\"time\",\"offset\"],\"properties\":{\"time\":{\"type\":\"number\",\"minimum\":0},\"offset\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}}}}},\
+                     {\"required\":[\"kind\",\"keys\"],\"properties\":{\"kind\":{\"const\":\"rotate\"},\"part\":{\"type\":[\"string\",\"null\"]},\"keys\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"required\":[\"time\",\"eulerDegrees\"],\"properties\":{\"time\":{\"type\":\"number\",\"minimum\":0},\"eulerDegrees\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}}}}}]}}}}\n\
+                     \x20     No other keys anywhere. part: a part name, or null = the WHOLE model. The clip id \
+                     becomes \"part_clip_<snake_case name>\" (names must be unique). Spins and rotations \
+                     pivot on the part's current bounding-box centre (whole model: the model's centre); \
+                     axis is in model space; offsets are model units; key times strictly increase; \
+                     values interpolate linearly and hold before the first / after the last key.",
+                ),
+            },
+            CommandSpec {
+                name: "animation.delete_part_clip",
+                description: "Delete a part clip by id (e.g. to replace it: delete then create, in one proposal).",
+                payload_example: r#"{"clipId": "part_clip_flying"}"#,
+                constraints: Some("JSON schema: {\"type\":\"object\",\"required\":[\"clipId\"],\"additionalProperties\":false,\"properties\":{\"clipId\":{\"type\":\"string\"}}}"),
+            },
+        ],
+    ),
+    (
         "SCENE",
         &[
             CommandSpec {
@@ -147,7 +196,8 @@ static COMMAND_SPECS: &[(&str, &[CommandSpec])] = &[
 fn priority_categories(mode: &str) -> &'static [&'static str] {
     match mode {
         "expression" => &["EXPRESSION", "MATERIAL"],
-        "mesh_edit" => &["MESH", "MATERIAL"],
+        "mesh_edit" => &["PARTS", "MESH", "MATERIAL"],
+        "ai" => &["PARTS", "MESH", "EXPRESSION", "MATERIAL"],
         "pose" => &["POSE", "EXPRESSION"],
         "animation" => &["ANIMATION", "POSE", "EXPRESSION"],
         "material" => &["MATERIAL", "EXPRESSION"],
@@ -505,6 +555,34 @@ pub struct LiveContext {
     /// Stage 37 — visual parts recognised on an *unrigged* mesh (BEAK/BODY/EYE…),
     /// so the AI can reason about a rigless character (e.g. the rubber duck).
     pub mesh_parts: Vec<crate::mesh_parts::VisualPart>,
+    /// Rigid parts of the loaded model (mesh nodes), current placement.
+    pub model_parts: Vec<ModelPartInfo>,
+    /// Whole model's bounding box `(min, max)` in model space.
+    pub model_bounds: Option<([f32; 3], [f32; 3])>,
+    /// Existing part clips.
+    pub part_clips: Vec<PartClipInfo>,
+    /// Labels of the pictures attached to the user's message, in order.
+    pub view_labels: Vec<String>,
+}
+
+/// A rigid part as the assistant sees it (model space, as it sits now).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPartInfo {
+    pub name: String,
+    pub center: [f32; 3],
+    pub size: [f32; 3],
+    pub vertex_count: usize,
+}
+
+/// An existing part clip, summarised for the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartClipInfo {
+    pub id: String,
+    pub name: String,
+    pub duration_seconds: f32,
+    pub looping: bool,
+    /// Tracks as compact JSON.
+    pub tracks_json: String,
 }
 
 // ── Prompt assembly ───────────────────────────────────────────────────────────
@@ -568,8 +646,10 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
         Rules:\n\
         - `name` must be an exact string from the list below — no invented names.\n\
         - `payload` keys must be camelCase and match the schema exactly.\n\
-        - `requiresUserApproval: false` only for trivially reversible changes.\n\
-        - Do not claim the change happened; you are *proposing* it.\n\
+        - Undoable edits of the model and its animation (part.place, part clips, sculpting,\n\
+          colours, expressions, transforms) are APPLIED AS SOON AS YOU REPLY, as one undo\n\
+          step the user can undo. So propose only what you mean, and say in one or two\n\
+          sentences what it changes. Other commands wait for the user's Apply click.\n\
         - If unsure of an id (assetId, poseId, clipId), ask the user instead.\n",
     );
 
@@ -683,7 +763,13 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
 
     let character = detect_character(&all_text);
 
-    if ctx.skeleton_bones.is_empty() {
+    if !ctx.model_parts.is_empty() && ctx.skeleton_bones.is_empty() {
+        out.push_str(&format!(
+            "\nCharacter type detected: {} (from the asset name)\n",
+            character.label()
+        ));
+        push_model_parts(&mut out, ctx);
+    } else if ctx.skeleton_bones.is_empty() {
         let has_parts = !ctx.mesh_parts.is_empty();
         if character != CharacterType::Generic || has_parts {
             // Recognised character and/or visual parts — show what we can see.
@@ -817,6 +903,95 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
     out
 }
 
+/// The rigid-part section: what the parts are, how to judge and fix them
+/// from the pictures, and how to animate them.
+fn push_model_parts(out: &mut String, ctx: &LiveContext) {
+    let v = |a: [f32; 3]| format!("({:.3}, {:.3}, {:.3})", a[0], a[1], a[2]);
+    out.push_str(
+        "\n════ MODEL PARTS (rigid parts you can place and animate) ══════════════════\n\n\
+        Axes: model space, +Y is UP. Units are the model's own. The app does NOT know which\n\
+        way the model faces: judge its front (nose, cockpit, headlights…) from the pictures.\n\
+        Each part is one rigid mesh; centre and size are its CURRENT axis-aligned bounding box\n\
+        (it may have been knocked out of place — that is what the user may ask you to fix).\n\n",
+    );
+    if let Some((lo, hi)) = ctx.model_bounds {
+        out.push_str(&format!(
+            "Whole model now: min {} max {}  (size {})\n",
+            v(lo),
+            v(hi),
+            v([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]])
+        ));
+    }
+    out.push_str("  part                   centre                        size                          verts\n");
+    for part in &ctx.model_parts {
+        out.push_str(&format!(
+            "  {:<22} {:<29} {:<29} {}\n",
+            part.name,
+            v(part.center),
+            v(part.size),
+            part.vertex_count
+        ));
+    }
+    if ctx.part_clips.is_empty() {
+        out.push_str("\nPart clips: none yet.\n");
+    } else {
+        out.push_str("\nPart clips:\n");
+        for clip in &ctx.part_clips {
+            out.push_str(&format!(
+                "  {}  \"{}\"  {:.2}s{}  tracks {}\n",
+                clip.id,
+                clip.name,
+                clip.duration_seconds,
+                if clip.looping { " looping" } else { "" },
+                clip.tracks_json
+            ));
+        }
+    }
+    if !ctx.view_labels.is_empty() {
+        out.push_str(
+            "\nPICTURES attached to the user's latest message (the model as it is NOW, at rest,\n\
+            each framing the whole model), in this order:\n",
+        );
+        for label in &ctx.view_labels {
+            out.push_str(&format!("  • {label}\n"));
+        }
+    }
+    out.push_str(
+        "\n── FIXING A MISPLACED PART ─────────────────────────────────────────────\n\
+        Look at the pictures and the part table together. A part that sits somewhere it\n\
+        can't belong (a rotor lying under or inside the body, a wheel floating above the\n\
+        roof, a part turned on its side) is out of place. Work out from the model's shape\n\
+        where and how it should sit, then propose part.place for it: rotationDegrees turns it\n\
+        about its own centre RELATIVE TO HOW IT SITS NOW; center is where its bounding-box\n\
+        centre must end up. You are not given the file's original positions — reason from\n\
+        the geometry (e.g. a main-rotor hub sits on top of the cabin, centred over the mast;\n\
+        a tail rotor sits at the side of the end of the tail boom). Use the other parts'\n\
+        boxes for numbers: e.g. the main rotor's centre Y ≈ top of the body + half the\n\
+        rotor's thickness.\n\
+        Bounding boxes of two-blade rotors mislead: the box is long along the blades and thin\n\
+        in BOTH other directions, so its size alone doesn't show which plane the blades sweep\n\
+        or which way it faces. Decide orientation from the pictures and the hub: a main\n\
+        rotor's hub/mast points down at the cabin and its blades' flat faces point up. If the\n\
+        blades' long axis is vertical, turn it horizontal by rotating about the horizontal\n\
+        axis perpendicular to it; if the long axis is horizontal but the blades stand on edge\n\
+        (flat faces / hub pointing sideways), rotate about the blades' own long axis.\n\
+        Only move parts that are wrong; leave correct parts alone.\n\
+        \n── ANIMATING ───────────────────────────────────────────────────────────\n\
+        A rotor spins about the axis through its hub perpendicular to the plane its blades\n\
+        sweep: main rotor → axis [0, 1, 0] (up); tail rotor → the sideways horizontal axis,\n\
+        perpendicular to the tail boom (boom along Z → axis [1, 0, 0]).\n\
+        \"Flying\": spin every rotor, 3–6 revolutions per second (at 60 fps that is 18°–36°\n\
+        per frame; much faster and a two-blade rotor strobes or seems to turn backwards).\n\
+        Make revolutionsPerSecond × durationSeconds a whole number so the loop is seamless.\n\
+        \"Going forward\": a translate track on the WHOLE model (part: null) along the front\n\
+        direction you judged from the pictures; keep the total distance modest (at most about\n\
+        half the model's length — the view has room for that) so it stays in view; keep the\n\
+        rotors spinning in that clip\n\
+        too. Use separate clips for separate requests (e.g. \"Flying\" and \"Fly forward\").\n\
+        To change a clip, delete it and create it again in the same proposal.\n",
+    );
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -888,6 +1063,7 @@ mod tests {
                 },
             ],
             mesh_parts: Vec::new(),
+            ..LiveContext::default()
         }
     }
 
@@ -932,6 +1108,65 @@ mod tests {
             prompt.contains("bird") || prompt.contains("duck"),
             "duck should be recognised as a bird"
         );
+    }
+
+    fn helicopter_context() -> LiveContext {
+        LiveContext {
+            current_mode: "ai".to_string(),
+            loaded_asset_name: "Helicopter".to_string(),
+            model_parts: vec![
+                ModelPartInfo {
+                    name: "Object_4".into(),
+                    center: [0.0, 1.6, -3.2],
+                    size: [2.5, 3.3, 10.8],
+                    vertex_count: 918,
+                },
+                ModelPartInfo {
+                    name: "blades_0".into(),
+                    center: [0.0, 0.35, -0.69],
+                    size: [11.5, 0.35, 0.7],
+                    vertex_count: 336,
+                },
+            ],
+            model_bounds: Some(([-5.7, 0.0, -8.6], [5.7, 3.3, 2.2])),
+            part_clips: vec![PartClipInfo {
+                id: "part_clip_flying".into(),
+                name: "Flying".into(),
+                duration_seconds: 2.0,
+                looping: true,
+                tracks_json: "[]".into(),
+            }],
+            view_labels: vec!["view 1 — front".into(), "view 2 — side".into()],
+            ..LiveContext::default()
+        }
+    }
+
+    #[test]
+    fn helicopter_prompt_gives_parts_axes_schemas_and_pictures() {
+        let prompt = build_system_prompt(&helicopter_context());
+        for needle in [
+            "part.place",
+            "animation.create_part_clip",
+            "animation.delete_part_clip",
+            "\"rotationDegrees\"",
+            "\"additionalProperties\":false",
+            "+Y is UP",
+            "judge its front",
+            "blades_0",
+            "(0.000, 0.350, -0.690)",
+            "part_clip_flying",
+            "view 2 — side",
+            "perpendicular to the plane its blades",
+            "two-blade rotors mislead",
+            "revolutions per second",
+            "whole model",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}");
+        }
+        // The assistant must not be offered a way to restore the file.
+        assert!(!prompt.contains("part.reset"));
+        assert!(!prompt.contains("cannot run"));
+        assert!(prompt.find("PARTS\n").unwrap() < prompt.find("EXPRESSION\n").unwrap());
     }
 
     #[test]

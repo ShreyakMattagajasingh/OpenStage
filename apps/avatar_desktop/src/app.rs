@@ -49,11 +49,16 @@ use scene::{SceneGraph, SceneId, SceneObject, SceneObjectKind, SceneSelection};
 use serde_json::json;
 use tracing::{debug, error, info, warn};
 use ui::{
-    asset_categories_for, draw_mode_bar, draw_side_panel, AiProposalCommandRow, EditorCategory,
-    EditorMode, EquippedSlotRow, SavedCharacterRow, SidePanelAction, SidePanelStatus,
+    asset_categories_for, AiProposalCommandRow, EditorCategory, EditorMode, EquippedSlotRow,
+    SavedCharacterRow, SidePanelAction, SidePanelStatus,
 };
 
 use crate::ai_chat::{self, AiChat};
+
+#[path = "app_ai.rs"]
+mod ai;
+#[path = "app_parts.rs"]
+mod parts;
 use crate::ai_contract::{self, LiveContext};
 use crate::ai_proposal::{self, AiCommandProposal, AiResponseKind, ParsedAiResponse};
 use crate::clip_io::{self, SavedClip};
@@ -64,6 +69,7 @@ use crate::project::{
     ProjectEquippedSlot, ProjectExportSettings, ProjectFileV1, ProjectKeyframe, ProjectMeshEdit,
     ProjectModel, ProjectObjectOverride, ProjectPose, ProjectSkeletonState,
 };
+use parts::PartPlayback;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
@@ -128,6 +134,11 @@ pub struct StartupOptions {
     pub project_path: Option<String>,
     /// Stage 30: validate this project file and exit (no window shown).
     pub project_validate_path: Option<String>,
+    /// After the startup script: export the model (with part clips) here.
+    pub export_glb_path: Option<String>,
+    /// After the startup script: write PNG renders of the model here (the
+    /// AI's viewpoints at rest, plus frames of a playing part clip).
+    pub capture_views_dir: Option<String>,
 }
 
 impl Default for StartupOptions {
@@ -143,6 +154,8 @@ impl Default for StartupOptions {
             script_report_path: None,
             project_path: None,
             project_validate_path: None,
+            export_glb_path: None,
+            capture_views_dir: None,
         }
     }
 }
@@ -306,6 +319,8 @@ pub enum AppSnapshot {
         expression_blend_weight: f32,
         editable_mesh: crate::mesh_edit::EditableMesh,
         model_source: ModelSource,
+        part_clips: Vec<animation::PartClip>,
+        playing_part_clip: Option<String>,
     },
     Static {
         model_source: ModelSource,
@@ -315,11 +330,29 @@ pub enum AppSnapshot {
         bone_metadata: HashMap<String, BoneRigMetadata>,
         attachment_points: BTreeMap<String, AttachmentPointRuntime>,
         editable_mesh: crate::mesh_edit::EditableMesh,
+        part_clips: Vec<animation::PartClip>,
+        playing_part_clip: Option<String>,
     },
 }
 
 fn elapsed_ms(start: Instant) -> f32 {
     start.elapsed().as_secs_f32() * 1000.0
+}
+
+/// The 3D viewport `[x, y, w, h]` in framebuffer pixels, from the rect (in
+/// logical points) the UI panels left free. Clamped to the framebuffer and
+/// never empty.
+fn viewport_pixels(rect: Option<egui::Rect>, pixels_per_point: f32, fb: [u32; 2]) -> [u32; 4] {
+    let [fb_w, fb_h] = fb;
+    let Some(rect) = rect else {
+        return [0, 0, fb_w.max(1), fb_h.max(1)];
+    };
+    let to_px = |v: f32| (v * pixels_per_point).round().max(0.0) as u32;
+    let x = to_px(rect.min.x).min(fb_w.saturating_sub(1));
+    let y = to_px(rect.min.y).min(fb_h.saturating_sub(1));
+    let right = to_px(rect.max.x).clamp(x + 1, fb_w.max(x + 1));
+    let bottom = to_px(rect.max.y).clamp(y + 1, fb_h.max(y + 1));
+    [x, y, (right - x).max(1), (bottom - y).max(1)]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,8 +488,19 @@ pub struct App {
     ai_response: Option<ParsedAiResponse>,
     /// Stage 32: dry-run analysis for the active AI proposal.
     ai_proposal_dry_run: Option<DryRunBatchReport>,
-    /// Stage 31: session-only API key (not persisted to disk).
-    ai_api_key: String,
+    /// Sign in with ChatGPT: client, sign-in task, models.
+    chatgpt: ai::ChatGptState,
+    /// The current proposal was applied (hide its Apply button).
+    ai_proposal_applied: bool,
+    /// What the assistant last applied, shown under the chat with Undo.
+    ai_notice: Option<String>,
+    /// Undo-stack length right after that edit (Undo is offered only while
+    /// it is still the newest step).
+    ai_notice_undo_len: Option<usize>,
+    /// `--export-glb` / `--capture-views`: outputs written after the
+    /// startup script.
+    startup_export_glb: Option<String>,
+    startup_capture_views: Option<String>,
 
     camera: OrbitCamera,
     light: Light,
@@ -496,6 +540,18 @@ pub struct App {
     model_source: ModelSource,
     /// Positions as loaded, so a saved project only stores real edits.
     mesh_original_positions: Vec<[f32; 3]>,
+    /// Mesh nodes of the loaded GLB (vertex ranges, baked transforms,
+    /// accessors), in vertex order. Empty for generated/placeholder meshes.
+    mesh_parts: Vec<animation::ModelPart>,
+    /// Normals as loaded (parallel to `mesh_original_positions`), so
+    /// `part.reset` restores shading too. Empty when not tracked.
+    mesh_original_normals: Vec<[f32; 3]>,
+    /// Rigid-part motion clips (undoable, saved in the project).
+    part_clips: Vec<animation::PartClip>,
+    /// The part clip playing in the viewport, if any.
+    part_playback: Option<PartPlayback>,
+    /// Part selected in the Parts panel.
+    selected_part: Option<String>,
     /// Stage 36 — projection state cached each frame so the mouse handler can
     /// pick/drag vertices (model matrix, camera view-proj, viewport in px).
     mesh_edit_view_proj: Option<Mat4>,
@@ -542,6 +598,15 @@ impl App {
         let egui_ctx = egui::Context::default();
         ui::fonts::install(&egui_ctx);
         ui::theme::apply(&egui_ctx);
+        // Optional UI zoom (e.g. 0.8 for more room on a small, high-DPI
+        // screen). egui's Ctrl+= / Ctrl+- also zoom at runtime.
+        if let Some(zoom) = std::env::var("AVATAR_STUDIO_UI_ZOOM")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|z| (0.5..=3.0).contains(z))
+        {
+            egui_ctx.set_zoom_factor(zoom);
+        }
         egui_extras::install_image_loaders(&egui_ctx);
 
         let character_store = CharacterStore::new(paths.characters_dir());
@@ -553,12 +618,6 @@ impl App {
         }
         let current_mode = config.editor.last_mode;
 
-        // Stage 0 — seed the AI key from the environment (loaded from `.env` at
-        // startup). The key stays in memory only.
-        let env_api_key = ai_chat::api_key_from_env().unwrap_or_default();
-        if !env_api_key.is_empty() {
-            tracing::info!("AI key loaded from environment");
-        }
         // A model saved by the removed Claude option would be rejected.
         if config.editor.ai_model.starts_with("claude") {
             config.editor.ai_model.clear();
@@ -611,7 +670,12 @@ impl App {
             ai_chat: AiChat::default(),
             ai_response: None,
             ai_proposal_dry_run: None,
-            ai_api_key: env_api_key,
+            chatgpt: ai::ChatGptState::default(),
+            ai_proposal_applied: false,
+            ai_notice: None,
+            ai_notice_undo_len: None,
+            startup_export_glb: options.export_glb_path.clone(),
+            startup_capture_views: options.capture_views_dir.clone(),
             camera: OrbitCamera::new(initial_aspect),
             light: Light::default(),
             mouse: MouseState::default(),
@@ -649,6 +713,11 @@ impl App {
             mesh_texture: None,
             model_source: ModelSource::default(),
             mesh_original_positions: Vec::new(),
+            mesh_parts: Vec::new(),
+            mesh_original_normals: Vec::new(),
+            part_clips: Vec::new(),
+            part_playback: None,
+            selected_part: None,
             mesh_edit_view_proj: None,
             mesh_edit_model: None,
             mesh_edit_viewport: [0.0; 4],
@@ -907,6 +976,8 @@ impl App {
                 expression_blend_weight: self.expression_blend_weight,
                 editable_mesh: self.editable_mesh.clone(),
                 model_source: self.model_source.clone(),
+                part_clips: self.part_clips.clone(),
+                playing_part_clip: self.part_playback.as_ref().map(|p| p.clip_id.clone()),
             }
         } else {
             AppSnapshot::Static {
@@ -917,6 +988,8 @@ impl App {
                 bone_metadata: self.bone_metadata.clone(),
                 attachment_points: self.attachment_points.clone(),
                 editable_mesh: self.editable_mesh.clone(),
+                part_clips: self.part_clips.clone(),
+                playing_part_clip: self.part_playback.as_ref().map(|p| p.clip_id.clone()),
             }
         }
     }
@@ -948,6 +1021,8 @@ impl App {
                 expression_blend_weight,
                 editable_mesh,
                 model_source,
+                part_clips,
+                playing_part_clip,
             } => {
                 if avatar.equipped(Slot::Body).is_some() {
                     // Only reload when the model or equipment really changed.
@@ -999,6 +1074,7 @@ impl App {
                 self.recompute_authored_playback_clip();
                 self.reblend_face_texture();
                 self.restore_editable_mesh(editable_mesh);
+                self.restore_part_clips(part_clips, playing_part_clip);
                 self.apply_scene_selection(selection);
             }
             AppSnapshot::Static {
@@ -1009,6 +1085,8 @@ impl App {
                 bone_metadata,
                 attachment_points,
                 editable_mesh,
+                part_clips,
+                playing_part_clip,
             } => {
                 if !self.shows_model(&model_source, &editable_mesh) {
                     self.load_model(&model_source, &editable_mesh, &label);
@@ -1021,6 +1099,7 @@ impl App {
                 self.attachment_points = attachment_points;
                 self.object_overrides = object_overrides;
                 self.restore_editable_mesh(editable_mesh);
+                self.restore_part_clips(part_clips, playing_part_clip);
                 self.apply_scene_selection(selection);
             }
         }
@@ -1083,6 +1162,8 @@ impl App {
             indices.to_vec(),
             vec![[0.0, 0.0]; positions.len()],
             None,
+            Vec::new(),
+            Vec::new(),
         );
         self.model_source = ModelSource::Generated;
         self.static_asset_id = None;
@@ -1096,9 +1177,18 @@ impl App {
         indices: Vec<u32>,
         uvs: Vec<[f32; 2]>,
         texture: Option<image::DynamicImage>,
+        parts: Vec<animation::ModelPart>,
+        normals: Vec<[f32; 3]>,
     ) {
         self.mesh_original_positions = positions.clone();
+        self.mesh_parts = parts;
         self.editable_mesh.set_geometry(positions, indices);
+        self.editable_mesh.set_normals(normals);
+        self.mesh_original_normals = self.editable_mesh.normals.clone();
+        // Clips and placements name the old model's parts.
+        self.part_clips.clear();
+        self.part_playback = None;
+        self.selected_part = None;
         self.mesh_uvs = uvs;
         self.mesh_texture = texture;
         self.mesh_edit_drag = None;
@@ -1137,10 +1227,18 @@ impl App {
         };
         let queue = &renderer.gpu.queue;
         let positions = &editable_mesh.positions;
-        if let Some(rt) = equipped_slots.get_mut(&Slot::Body) {
-            rt.mesh.update_positions(queue, positions);
-        } else if let Some(mesh) = static_mesh.as_mut() {
-            mesh.update_positions(queue, positions);
+        let normals = &editable_mesh.normals;
+        let mesh = if let Some(rt) = equipped_slots.get_mut(&Slot::Body) {
+            Some(&mut rt.mesh)
+        } else {
+            static_mesh.as_mut()
+        };
+        if let Some(mesh) = mesh {
+            if normals.len() == positions.len() {
+                mesh.update_positions_and_normals(queue, positions, normals);
+            } else {
+                mesh.update_positions(queue, positions);
+            }
         }
     }
 
@@ -1201,6 +1299,10 @@ impl App {
     /// Begin a vertex drag if the cursor is over a vertex. Returns `true` when a
     /// vertex was grabbed (so the caller can suppress camera orbit).
     fn mesh_edit_begin_drag(&mut self, cursor: [f64; 2]) -> bool {
+        // The dots sit at rest positions; don't pick them under a moving model.
+        if self.part_clip_playing() {
+            return false;
+        }
         let Some(idx) = self.mesh_edit_pick(cursor) else {
             return false;
         };
@@ -2217,9 +2319,14 @@ impl App {
         };
         let sculpted = self.model_source == ModelSource::Generated
             || self.editable_mesh.positions != self.mesh_original_positions;
-        proj.mesh_edit = sculpted.then(|| ProjectMeshEdit {
+        let normals_edited = !self.editable_mesh.normals.is_empty()
+            && self.editable_mesh.normals != self.mesh_original_normals;
+        proj.mesh_edit = (sculpted || normals_edited).then(|| ProjectMeshEdit {
             positions: self.editable_mesh.positions.clone(),
+            normals: normals_edited.then(|| self.editable_mesh.normals.clone()),
+            part_placements: self.editable_mesh.part_placements.clone(),
         });
+        proj.part_clips = self.part_clips.clone();
         proj.skeleton = skeleton;
         proj.poses = poses;
         proj.clips = clips;
@@ -2257,6 +2364,7 @@ impl App {
                 ProjectModel::Generated { .. } => "generated",
             }),
             "meshEditVertexCount": proj.mesh_edit.as_ref().map(|edit| edit.positions.len()),
+            "partClipCount": proj.part_clips.len(),
         }))
     }
 
@@ -2463,7 +2571,14 @@ impl App {
         self.static_asset_id = None;
         // Drop the previous model's geometry; callers that have a sculptable
         // model call `set_mesh_geometry` afterwards.
-        self.set_mesh_geometry(Vec::new(), Vec::new(), Vec::new(), None);
+        self.set_mesh_geometry(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
         self.model_source = ModelSource::Placeholder;
 
         // Drop avatar-mode state.
@@ -2583,6 +2698,8 @@ impl App {
             loaded.cpu_indices,
             loaded.cpu_uvs,
             loaded.base_color_image,
+            loaded.parts,
+            loaded.cpu_normals,
         );
         self.model_source = meta
             .map(|m| ModelSource::Asset(m.id.clone()))
@@ -3380,8 +3497,45 @@ impl App {
             SidePanelAction::AiSetModel(model) => {
                 self.config.editor.ai_model = model;
             }
-            SidePanelAction::AiSetApiKey(key) => {
-                self.ai_api_key = key;
+            SidePanelAction::AiSignIn => self.start_sign_in(),
+            SidePanelAction::AiCancelSignIn => self.cancel_sign_in(),
+            SidePanelAction::AiSignOut => self.sign_out(),
+            SidePanelAction::AiOpenManageUsage => {
+                if let Err(e) = chatgpt::open_system_browser(chatgpt::MANAGE_USAGE_URL) {
+                    self.toast_error(format!("Could not open the browser: {e}"), 4);
+                }
+            }
+            SidePanelAction::AiDismissPlanNotice => {
+                self.config.editor.chatgpt_plan_notice_shown = true;
+            }
+            SidePanelAction::SelectPart(part) => self.selected_part = part,
+            SidePanelAction::PlacePart {
+                part,
+                center,
+                rotation_degrees,
+                scale,
+            } => self.place_part_from_panel(part, center, rotation_degrees, scale),
+            SidePanelAction::ResetPart(part) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::PartReset(commands::PartResetPayload { part }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    self.toast_error(format!("Reset failed: {e}"), 4);
+                }
+            }
+            SidePanelAction::PlayPartClip(id) => self.play_part_clip(&id),
+            SidePanelAction::StopPartClip => self.stop_part_clip(),
+            SidePanelAction::DeletePartClip(clip_id) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::AnimationDeletePartClip(
+                        commands::AnimationDeletePartClipPayload { clip_id },
+                    ),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    self.toast_error(format!("Delete failed: {e}"), 4);
+                }
             }
             SidePanelAction::AiDryRunProposal => {
                 self.handle_ai_dry_run_proposal();
@@ -3551,6 +3705,19 @@ impl App {
         if let Some(edit) = &proj.mesh_edit {
             if edit.positions.len() == self.editable_mesh.positions.len() {
                 self.editable_mesh.positions.clone_from(&edit.positions);
+                if let Some(normals) = &edit.normals {
+                    if normals.len() == edit.positions.len() {
+                        self.editable_mesh.normals.clone_from(normals);
+                    } else {
+                        problems.push("the saved normals don't match the model".into());
+                    }
+                }
+                self.editable_mesh.part_placements = edit
+                    .part_placements
+                    .iter()
+                    .filter(|(name, _)| self.mesh_parts.iter().any(|p| p.name == **name))
+                    .map(|(name, placement)| (name.clone(), *placement))
+                    .collect();
                 self.upload_editable_mesh_positions();
             } else {
                 problems.push("the model file changed, so the saved sculpt was not applied".into());
@@ -3685,6 +3852,18 @@ impl App {
             .collect();
         self.active_pose_id = proj.avatar.active_pose_id.clone();
         self.active_clip_id = proj.avatar.active_clip_id.clone();
+
+        // Part clips: keep those whose parts this model still has.
+        let part_names = self.movable_part_names();
+        let (valid, invalid): (Vec<_>, Vec<_>) = proj
+            .part_clips
+            .iter()
+            .cloned()
+            .partition(|clip| clip.validate(&part_names).is_ok());
+        for clip in invalid {
+            problems.push(format!("part clip '{}' doesn't fit this model", clip.name));
+        }
+        self.restore_part_clips(valid, None);
 
         self.expression_blend_weight = proj.avatar.expression_blend_weight;
         if let Err(e) = self.expression_apply_preset(&ExpressionApplyPresetPayload {
@@ -3823,6 +4002,12 @@ impl App {
     }
 
     fn build_live_context(&self) -> LiveContext {
+        self.build_live_context_with(Vec::new())
+    }
+
+    /// Live context for the prompt; `view_labels` name the pictures attached
+    /// to the message.
+    fn build_live_context_with(&self, view_labels: Vec<String>) -> LiveContext {
         let current_mode = serde_json::to_value(self.current_mode)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
@@ -3924,16 +4109,40 @@ impl App {
             skeleton_bones,
             loaded_asset_name,
             mesh_parts,
+            model_parts: self
+                .part_infos()
+                .into_iter()
+                .filter(|p| p.movable)
+                .map(|p| ai_contract::ModelPartInfo {
+                    name: p.name,
+                    center: p.center.to_array(),
+                    size: p.size.to_array(),
+                    vertex_count: p.vertex_count,
+                })
+                .collect(),
+            model_bounds: self
+                .model_bounds()
+                .filter(|_| !self.mesh_parts.is_empty())
+                .map(|(lo, hi)| (lo.to_array(), hi.to_array())),
+            part_clips: self
+                .part_clips
+                .iter()
+                .map(|c| ai_contract::PartClipInfo {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    duration_seconds: c.duration_seconds,
+                    looping: c.looping,
+                    tracks_json: serde_json::to_string(&c.tracks).unwrap_or_default(),
+                })
+                .collect(),
+            view_labels,
         }
-    }
-
-    fn build_ai_system_prompt(&self) -> String {
-        ai_contract::build_system_prompt(&self.build_live_context())
     }
 
     fn clear_ai_proposal_state(&mut self) {
         self.ai_response = None;
         self.ai_proposal_dry_run = None;
+        self.ai_proposal_applied = false;
     }
 
     fn current_ai_proposal(&self) -> Option<&AiCommandProposal> {
@@ -3969,7 +4178,26 @@ impl App {
             return;
         };
         let script = proposal.to_script(self.proposal_script_name(&proposal));
-        let report = router.dry_run_batch(self, &script);
+        let mut report = router.dry_run_batch(self, &script);
+        // Commands the assistant may not use fail the dry-run.
+        for (index, step) in proposal.commands.iter().enumerate() {
+            if ai::forbidden_for_ai(step.name) {
+                if let Some(step_report) = report.reports.get_mut(index) {
+                    step_report.valid = false;
+                    step_report.predicted_changes.clear();
+                    step_report.diagnostics.push(commands::ValidationWarning {
+                        code: "NOT_FOR_AI".into(),
+                        message: format!(
+                            "{} is not available to the assistant; place parts with part.place",
+                            step.name.as_str()
+                        ),
+                        severity: commands::ValidationSeverity::Error,
+                    });
+                }
+            }
+        }
+        report.error_count = report.reports.iter().filter(|r| !r.valid).count();
+        report.valid = report.error_count == 0;
         self.ai_proposal_dry_run = Some(report.clone());
         if let Some(parsed) = self.ai_response.as_mut() {
             if let Some(proposal) = parsed.proposal.as_mut() {
@@ -4029,6 +4257,11 @@ impl App {
         }
         self.ai_response = Some(parsed);
         self.refresh_ai_proposal_analysis();
+        // "Auto fix": undoable edits that pass the dry-run run right away, as
+        // one undo step; anything else waits for the Apply click.
+        if self.proposal_auto_applicable() {
+            self.apply_ai_proposal(true);
+        }
     }
 
     fn poll_ai_response(&mut self) -> bool {
@@ -4058,15 +4291,38 @@ impl App {
     }
 
     fn handle_ai_apply_proposal(&mut self) {
-        let Some(proposal) = self.current_ai_proposal().cloned() else {
+        let Some(proposal) = self.current_ai_proposal() else {
             self.toast_info("No AI proposal to apply", 2);
             return;
         };
+        if self.ai_proposal_applied {
+            self.toast_info("This proposal was already applied", 2);
+            return;
+        }
+        let groupable = proposal.commands.iter().all(|s| {
+            !matches!(
+                s.name,
+                commands::CommandName::HistoryUndo
+                    | commands::CommandName::HistoryRedo
+                    | commands::CommandName::LegacyUndoable
+                    | commands::CommandName::ProjectNew
+                    | commands::CommandName::ProjectOpen
+                    | commands::CommandName::ProjectSave
+                    | commands::CommandName::ProjectSaveAs
+                    | commands::CommandName::ProjectClose
+                    | commands::CommandName::ProjectValidate
+            )
+        });
+        let proposal = proposal.clone();
         if let Some(report) = self.ai_proposal_dry_run.as_ref() {
             if !report.valid {
                 self.toast_error("AI proposal has dry-run errors", 3);
                 return;
             }
+        }
+        if groupable {
+            self.apply_ai_proposal(false);
+            return;
         }
         for step in &proposal.commands {
             let env = self.command(CommandSource::AiPrompt, step.payload.clone());
@@ -4075,6 +4331,7 @@ impl App {
                 return;
             }
         }
+        self.ai_proposal_applied = true;
         self.toast_success(
             format!(
                 "Applied AI proposal ({} command(s))",
@@ -4106,13 +4363,15 @@ impl App {
     }
 
     fn handle_ai_send(&mut self, text: String) {
-        if self.ai_api_key.trim().is_empty() {
-            self.ai_chat.last_error =
-                Some("Enter an API key in the AI settings panel first.".to_string());
-            return;
-        }
+        let (client, model) = match self.ai_request_target() {
+            Ok(target) => target,
+            Err(reason) => {
+                self.ai_chat.last_error = Some(reason);
+                return;
+            }
+        };
         self.clear_ai_proposal_state();
-        // Add the user message.
+        self.ai_notice = None;
         self.ai_chat.messages.push(ai_chat::AiMessage {
             role: ai_chat::MessageRole::User,
             content: text,
@@ -4120,24 +4379,24 @@ impl App {
         self.ai_chat.is_loading = true;
         self.ai_chat.last_error = None;
 
-        // Build system prompt with live avatar context.
-        let system = self.build_ai_system_prompt();
-
-        // Model: use config override or provider default.
-        let model = if self.config.editor.ai_model.is_empty() {
-            ai_chat::DEFAULT_MODEL.to_string()
+        // Pictures of the model as it is now, so the assistant can judge it.
+        let views = if self.mesh_parts.is_empty() && self.editable_mesh.positions.is_empty() {
+            Vec::new()
         } else {
-            self.config.editor.ai_model.clone()
+            self.ai_views(ai::AI_VIEW_SIZE)
         };
+        let labels: Vec<String> = views.iter().map(|v| v.label.to_string()).collect();
+        let system = ai_contract::build_system_prompt(&self.build_live_context_with(labels));
+        let images = views.into_iter().map(|v| v.png).collect();
 
-        // Launch the background request.
         let result: ai_chat::PendingSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
         self.ai_chat.pending = Some(std::sync::Arc::clone(&result));
         ai_chat::send_request(
-            self.ai_api_key.clone(),
+            client,
             model,
-            self.ai_chat.messages.clone(),
             system,
+            self.ai_chat.messages.clone(),
+            images,
             result,
             self.egui_ctx.clone(),
         );
@@ -4147,10 +4406,13 @@ impl App {
     /// structure. `extra` is an optional refinement instruction appended to the
     /// prompt (e.g. "make the beak longer") for iterative correction.
     fn handle_mesh_generate(&mut self, extra: Option<String>) {
-        if self.ai_api_key.trim().is_empty() {
-            self.toast_error("Set an API key (.env or AI panel) first.", 4);
-            return;
-        }
+        let (client, model) = match self.ai_request_target() {
+            Ok(target) => target,
+            Err(reason) => {
+                self.toast_error(reason, 4);
+                return;
+            }
+        };
         if self.mesh_gen_loading {
             return; // one request at a time
         }
@@ -4168,11 +4430,6 @@ impl App {
             ));
         }
 
-        let model = if self.config.editor.ai_model.is_empty() {
-            ai_chat::DEFAULT_MODEL.to_string()
-        } else {
-            self.config.editor.ai_model.clone()
-        };
         let messages = vec![ai_chat::AiMessage {
             role: ai_chat::MessageRole::User,
             content: prompt,
@@ -4187,10 +4444,11 @@ impl App {
         self.mesh_gen_loading = true;
         self.toast_info("Generating mesh from the loaded model…", 2);
         ai_chat::send_request(
-            self.ai_api_key.clone(),
+            client,
             model,
-            messages,
             system,
+            messages,
+            Vec::new(),
             result,
             self.egui_ctx.clone(),
         );
@@ -4749,9 +5007,12 @@ impl App {
                             loaded.cpu_indices,
                             loaded.cpu_uvs,
                             loaded.base_color_image,
+                            loaded.parts,
+                            loaded.cpu_normals,
                         );
                         self.model_source = ModelSource::Asset(meta.id.clone());
                         self.static_asset_id = Some(meta.id.clone());
+                        self.frame_static_model();
                         self.sync_scene_graph();
                     }
                     Err(e) => {
@@ -4808,7 +5069,10 @@ impl App {
                         loaded.cpu_indices,
                         loaded.cpu_uvs,
                         loaded.base_color_image,
+                        loaded.parts,
+                        loaded.cpu_normals,
                     );
+                    self.frame_static_model();
                 }
                 self.model_source = ModelSource::File(path);
                 self.sync_scene_graph();
@@ -4848,11 +5112,38 @@ impl App {
     ) -> anyhow::Result<renderer::RgbaScreenshot> {
         let mut camera = self.camera;
         camera.set_aspect([size, size]);
-        match view {
-            ExportView::FullBody => camera.preset_full_body(),
-            ExportView::Portrait => camera.preset_face(),
+        // Static models (vehicles, props) are framed by their bounds; avatars
+        // keep the full-body / portrait presets.
+        let framed = (!self.panel_status.avatar_mode && view == ExportView::FullBody)
+            .then(|| {
+                self.framing_camera(
+                    1.0,
+                    parts::DEFAULT_FRAMING_YAW,
+                    parts::DEFAULT_FRAMING_PITCH,
+                    parts::ROOMY_FRAMING_MARGIN,
+                )
+            })
+            .flatten();
+        match (framed, view) {
+            (Some(framed), _) => camera = framed,
+            (None, ExportView::FullBody) => camera.preset_full_body(),
+            (None, ExportView::Portrait) => camera.preset_face(),
         }
         camera.yaw += yaw_offset;
+        let part_palette = self.current_part_palette();
+        self.capture_with_camera(size, &camera, transparent_background, part_palette.as_ref())
+    }
+
+    /// Render the scene offscreen with `camera`. `part_palette` moves the
+    /// static model's parts (a playing part clip); `None` draws them at rest.
+    fn capture_with_camera(
+        &mut self,
+        size: u32,
+        camera: &OrbitCamera,
+        transparent_background: bool,
+        part_palette: Option<&SkinningPalette>,
+    ) -> anyhow::Result<renderer::RgbaScreenshot> {
+        let camera = *camera;
 
         let posed_world_transforms = self
             .skeleton
@@ -4886,7 +5177,13 @@ impl App {
                         mesh: &rt.mesh,
                         model,
                         material: &rt.material,
-                        skinning_palette: if rt.is_skinned { palette_ref } else { None },
+                        skinning_palette: if rt.is_skinned {
+                            palette_ref
+                        } else if rt.mesh.rigid_parts && slot == Slot::Body {
+                            part_palette
+                        } else {
+                            None
+                        },
                     });
                 }
             }
@@ -4905,7 +5202,7 @@ impl App {
                 mesh,
                 model,
                 material,
-                skinning_palette: None,
+                skinning_palette: if mesh.rigid_parts { part_palette } else { None },
             });
         }
         if instances.is_empty() {
@@ -4967,8 +5264,22 @@ impl App {
         }
         let bytes =
             std::fs::read(&source).map_err(|e| format!("read {}: {e}", source.display()))?;
-        let patched = export::gltf::patch_glb_positions(&bytes, &self.editable_mesh.positions)
-            .map_err(|e| e.to_string())?;
+        if self.mesh_parts.is_empty() {
+            return Err("the loaded model has no mesh parts to export".into());
+        }
+        // Normals turned by `part.place` are written back; sculpting doesn't
+        // recompute normals, so those vertices keep the file's.
+        let normals = (self.editable_mesh.normals.len() == self.editable_mesh.positions.len())
+            .then_some(self.editable_mesh.normals.as_slice());
+        let animations = self.part_animations_for_export();
+        let patched = export::gltf::export_glb(
+            &bytes,
+            &self.mesh_parts,
+            &self.editable_mesh.positions,
+            normals,
+            &animations,
+        )
+        .map_err(|e| e.to_string())?;
         std::fs::write(destination, patched)
             .map_err(|e| format!("write {}: {e}", destination.display()))
     }
@@ -5206,6 +5517,22 @@ impl App {
         std::fs::write(&manifest, body)?;
         paths.push(manifest);
         Ok(paths)
+    }
+
+    /// `--export-glb` / `--capture-views`, run after the startup script.
+    fn write_startup_outputs(&mut self) {
+        if let Some(path) = self.startup_export_glb.take() {
+            match self.export_model_glb(Path::new(&path)) {
+                Ok(()) => info!(path = %path, "model exported"),
+                Err(e) => error!("--export-glb failed: {e}"),
+            }
+        }
+        if let Some(dir) = self.startup_capture_views.take() {
+            match self.write_capture_views(Path::new(&dir)) {
+                Ok(paths) => info!(count = paths.len(), dir = %dir, "views captured"),
+                Err(e) => error!("--capture-views failed: {e:?}"),
+            }
+        }
     }
 
     fn setup_agent_perf(&mut self) -> anyhow::Result<()> {
@@ -5452,7 +5779,62 @@ impl App {
             .collect();
         self.panel_status.ai_loading = self.ai_chat.is_loading;
         self.panel_status.ai_last_error = self.ai_chat.last_error.clone();
-        self.panel_status.ai_model = self.config.editor.ai_model.clone();
+        // Open the ChatGPT credential store once the assistant is on screen
+        // (it is a side panel in every mode of the interactive editor).
+        let assistant_shown = ui::mode_layout(self.current_mode)
+            .has_section(ui::LeftSection::AiChat)
+            || (self.startup_mode == StartupMode::Interactive
+                && ui::shell::assistant_visible(&self.egui_ctx));
+        if assistant_shown {
+            self.ensure_chatgpt();
+        }
+        self.fill_chatgpt_status();
+        self.panel_status.ai_proposal_applied = self.ai_proposal_applied;
+        self.panel_status.ai_notice = self.ai_notice.clone();
+        self.panel_status.ai_notice_can_undo = self.ai_notice_undo_len.is_some()
+            && self
+                .command_router
+                .as_ref()
+                .map(|r| r.command_history().len())
+                == self.ai_notice_undo_len
+            && self.panel_status.can_undo;
+
+        // Parts panel.
+        self.panel_status.parts = self
+            .part_infos()
+            .into_iter()
+            .map(|info| ui::PartRow {
+                rotation_degrees: info.placement.euler_degrees(),
+                scale: info.placement.scale,
+                moved: !info.placement.is_identity() || self.part_moved(&info.name),
+                center: info.center.to_array(),
+                size: info.size.to_array(),
+                movable: info.movable,
+                name: info.name,
+            })
+            .collect();
+        if self
+            .selected_part
+            .as_ref()
+            .is_some_and(|name| !self.panel_status.parts.iter().any(|p| p.name == *name))
+        {
+            self.selected_part = None;
+        }
+        self.panel_status.selected_part = self.selected_part.clone();
+        let playing = self.part_playback.as_ref().map(|p| p.clip_id.clone());
+        self.panel_status.part_clips = self
+            .part_clips
+            .iter()
+            .map(|c| ui::PartClipRow {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                duration_seconds: c.duration_seconds,
+                looping: c.looping,
+                track_count: c.tracks.len(),
+                playing: playing.as_deref() == Some(c.id.as_str()),
+            })
+            .collect();
+        self.panel_status.part_clip_playing = playing.is_some();
         self.panel_status.ai_response_kind = self
             .ai_response
             .as_ref()
@@ -5536,6 +5918,7 @@ impl App {
         // Tick animation here so the slot-iteration block below can use a
         // shared `&` borrow of self.skeleton + self.animation_*.
         let dt = self.clock.tick();
+        self.tick_part_playback(dt.as_secs_f32());
         // Prefer the authored playback clip; fall back to the GLB-loaded clips.
         let playback_clip = self
             .authored_playback_clip
@@ -5555,22 +5938,22 @@ impl App {
 
         // Stage 36 — compute vertex overlay dots before the egui closure so the
         // paint loop captures only locals (avoids borrowing self twice).
-        let (mesh_overlay_dots, mesh_overlay_origin) = if self.current_mode == EditorMode::MeshEdit
-        {
-            let screen = self.mesh_edit_screen_positions();
-            let dots = crate::mesh_edit::compute_vertex_dots(
-                &screen,
-                self.editable_mesh.selected_vertex,
-                3.0,
-                6.0,
-            );
-            (
-                dots,
-                [self.mesh_edit_viewport[0], self.mesh_edit_viewport[1]],
-            )
-        } else {
-            (Vec::new(), [0.0, 0.0])
-        };
+        let (mesh_overlay_dots, mesh_overlay_origin) =
+            if self.current_mode == EditorMode::MeshEdit && !self.part_clip_playing() {
+                let screen = self.mesh_edit_screen_positions();
+                let dots = crate::mesh_edit::compute_vertex_dots(
+                    &screen,
+                    self.editable_mesh.selected_vertex,
+                    3.0,
+                    6.0,
+                );
+                (
+                    dots,
+                    [self.mesh_edit_viewport[0], self.mesh_edit_viewport[1]],
+                )
+            } else {
+                (Vec::new(), [0.0, 0.0])
+            };
 
         // --- 1. Run an egui frame --------------------------------------------
         let window = self.window.as_ref()?;
@@ -5578,24 +5961,28 @@ impl App {
         let egui_start = Instant::now();
         let raw_input = egui_state.take_egui_input(window);
         let mut panel_action: Option<SidePanelAction> = None;
+        // The space the panels leave for the 3D scene, in logical points.
+        let mut viewport_points: Option<egui::Rect> = None;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            let top = draw_mode_bar(ctx, self.current_mode);
-            let left = draw_side_panel(
+            let frame = ui::draw_editor(
                 ctx,
                 &mut self.selected_category,
                 self.current_mode,
                 &self.panel_status,
                 &self.current_assets,
             );
-            let right = if self.panel_status.inspector_visible {
-                ui::draw_inspector_panel(ctx, &self.panel_status)
-            } else {
-                None
-            };
-            // Inspector wins when both produce an action in the same frame
-            // (typical case: user clicks inspector while left panel state
-            // also changed). Left actions still flow through next tick.
-            panel_action = right.or(left).or(top);
+            // Right panel wins when several panels produce an action in the
+            // same frame; the others flow through next tick.
+            panel_action = frame.action;
+            viewport_points = Some(frame.viewport);
+            // Toasts sit in the viewport's bottom-right corner, clear of the
+            // panels.
+            let screen = ctx.screen_rect();
+            let margin = egui::vec2(
+                (screen.max.x - frame.viewport.max.x).max(0.0) + 12.0,
+                (screen.max.y - frame.viewport.max.y).max(0.0) + 12.0,
+            );
+            self.toasts = std::mem::take(&mut self.toasts).with_margin(margin);
 
             // Stage 36 — paint the vertex overlay dots over the 3D viewport.
             if !mesh_overlay_dots.is_empty() {
@@ -5629,24 +6016,12 @@ impl App {
         let textures_delta = full_output.textures_delta;
         let tessellate_ms = elapsed_ms(tessellate_start);
 
-        // Carve viewport so the scene sits between the left and right
-        // panels (Stage 20 added the right-side Inspector panel).
+        // The scene goes in the space the panels left (the side panels are
+        // resizable and the right one can be hidden).
         let renderer_ref = self.renderer.as_ref()?;
         let [fb_w, fb_h] = renderer_ref.size();
-        let left_px = (ui::SIDE_PANEL_WIDTH * pixels_per_point).round() as u32;
-        let inspector_px = if self.panel_status.inspector_visible {
-            (ui::INSPECTOR_PANEL_WIDTH * pixels_per_point).round() as u32
-        } else {
-            0
-        };
-        let reserved_px = left_px + inspector_px;
-        let reserved_px = reserved_px.min(fb_w.saturating_sub(1));
-        let left_px = left_px.min(reserved_px);
-        let top_px = (ui::MODE_BAR_HEIGHT * pixels_per_point).round() as u32;
-        let top_px = top_px.min(fb_h.saturating_sub(1));
-        let viewport_w = fb_w - reserved_px;
-        let viewport_h = fb_h.saturating_sub(top_px).max(1);
-        let viewport_rect = [left_px, top_px, viewport_w, viewport_h];
+        let viewport_rect = viewport_pixels(viewport_points, pixels_per_point, [fb_w, fb_h]);
+        let [_, _, viewport_w, viewport_h] = viewport_rect;
         self.camera.set_aspect([viewport_w, viewport_h]);
 
         // --- 2. Pose math ----------------------------------------------------
@@ -5776,6 +6151,9 @@ impl App {
         }
 
         let palette_ref = skinning_palette.as_ref();
+        // A playing part clip moves the static model's parts.
+        let part_palette = self.current_part_palette();
+        let part_palette_ref = part_palette.as_ref();
         let mut instances: Vec<SceneInstance<'_>> = Vec::new();
         if avatar_mode {
             for (slot, model) in &slot_models {
@@ -5784,7 +6162,13 @@ impl App {
                         mesh: &rt.mesh,
                         model: *model,
                         material: &rt.material,
-                        skinning_palette: if rt.is_skinned { palette_ref } else { None },
+                        skinning_palette: if rt.is_skinned {
+                            palette_ref
+                        } else if rt.mesh.rigid_parts && *slot == Slot::Body {
+                            part_palette_ref
+                        } else {
+                            None
+                        },
                     });
                 }
             }
@@ -5805,7 +6189,11 @@ impl App {
                 mesh,
                 model,
                 material,
-                skinning_palette: None,
+                skinning_palette: if mesh.rigid_parts {
+                    part_palette_ref
+                } else {
+                    None
+                },
             });
         }
         let instance_count = instances.len() as u32;
@@ -5967,6 +6355,7 @@ impl ApplicationHandler for App {
             } else {
                 self.handle_execute_script();
             }
+            self.write_startup_outputs();
             if let Some(report_path) = self.startup_script_report_path.take() {
                 if let Ok(json) = self.script_run_json() {
                     let _ = std::fs::write(&report_path, json);
@@ -6058,6 +6447,11 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 // Stage 31: integrate any completed AI response.
                 if self.poll_ai_response() {
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
+                }
+                if self.poll_chatgpt() {
                     if let Some(w) = self.window.as_ref() {
                         w.request_redraw();
                     }
@@ -7373,6 +7767,50 @@ impl CommandRuntime for App {
         Ok(())
     }
 
+    // ── Rigid parts (app_parts.rs) ─────────────────────────────────────────────
+
+    fn validate_part_place(&self, payload: &commands::PartPlacePayload) -> ValidationResult {
+        self.check_part_place(payload)
+    }
+
+    fn part_place(&mut self, payload: &commands::PartPlacePayload) -> Result<(), CommandError> {
+        self.apply_part_place(payload)
+    }
+
+    fn validate_part_reset(&self, payload: &commands::PartResetPayload) -> ValidationResult {
+        self.check_part_reset(payload)
+    }
+
+    fn part_reset(&mut self, payload: &commands::PartResetPayload) -> Result<(), CommandError> {
+        self.apply_part_reset(payload)
+    }
+
+    fn part_clip_ids(&self) -> Vec<String> {
+        self.part_clip_id_list()
+    }
+
+    fn validate_animation_create_part_clip(
+        &self,
+        payload: &commands::AnimationCreatePartClipPayload,
+        existing_ids: &[String],
+    ) -> ValidationResult {
+        self.check_create_part_clip(payload, existing_ids)
+    }
+
+    fn animation_create_part_clip(
+        &mut self,
+        payload: &commands::AnimationCreatePartClipPayload,
+    ) -> Result<(), CommandError> {
+        self.apply_create_part_clip(payload)
+    }
+
+    fn animation_delete_part_clip(
+        &mut self,
+        payload: &commands::AnimationDeletePartClipPayload,
+    ) -> Result<(), CommandError> {
+        self.apply_delete_part_clip(payload)
+    }
+
     // ── Stage 30 project commands ──────────────────────────────────────────────
 
     fn project_save(
@@ -7622,6 +8060,10 @@ impl CommandRuntime for App {
                     ),
                 )]
             }
+            CommandPayload::PartPlace(_)
+            | CommandPayload::PartReset(_)
+            | CommandPayload::AnimationCreatePartClip(_)
+            | CommandPayload::AnimationDeletePartClip(_) => self.preview_part_payload(payload),
             _ => Vec::new(),
         }
     }
@@ -7630,6 +8072,25 @@ impl CommandRuntime for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_pixels_scales_and_clamps() {
+        let rect = egui::Rect::from_min_max(egui::pos2(272.0, 44.0), egui::pos2(832.0, 588.0));
+        assert_eq!(
+            viewport_pixels(Some(rect), 1.5, [1728, 918]),
+            [408, 66, 840, 816]
+        );
+        // Past the framebuffer edge: clamped, never empty.
+        let wide = egui::Rect::from_min_max(egui::pos2(100.0, 10.0), egui::pos2(5000.0, 5000.0));
+        assert_eq!(
+            viewport_pixels(Some(wide), 1.0, [800, 600]),
+            [100, 10, 700, 590]
+        );
+        let gone = egui::Rect::from_min_max(egui::pos2(900.0, 700.0), egui::pos2(900.0, 700.0));
+        let [_, _, w, h] = viewport_pixels(Some(gone), 1.0, [800, 600]);
+        assert!(w >= 1 && h >= 1);
+        assert_eq!(viewport_pixels(None, 1.0, [800, 600]), [0, 0, 800, 600]);
+    }
 
     #[test]
     fn scene_sync_exports_camera_and_light_for_empty_app() {
@@ -7956,6 +8417,8 @@ mod tests {
             vec![0, 1, 0],
             Vec::new(),
             None,
+            Vec::new(),
+            Vec::new(),
         );
         app
     }
