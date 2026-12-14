@@ -21,7 +21,7 @@ fn main() -> anyhow::Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         cwd = ?std::env::current_dir().ok(),
-        "starting Avatar Studio"
+        "starting OpenStage"
     );
 
     let event_loop = EventLoop::new()?;

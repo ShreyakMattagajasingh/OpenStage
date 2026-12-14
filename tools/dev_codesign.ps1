@@ -1,17 +1,17 @@
-# Avatar Studio — generate the self-signed dev code-signing cert.
+# OpenStage — generate the self-signed dev code-signing cert.
 #
 # Run once on a fresh dev machine. Writes a PFX to
 #   %USERPROFILE%\.avatar_studio\dev-cert.pfx
 # with the password from $env:AVATAR_STUDIO_PFX_PASS (or "avatar-studio-dev"
 # if the env var is unset).
 #
-# The resulting cert is "Avatar Studio Dev" — only trusted on machines that
+# The resulting cert is "OpenStage Dev" — only trusted on machines that
 # explicitly install it into the Trusted Root Certification Authorities
 # store. Production builds should swap in an OV/EV cert via `build_installer.ps1`.
 
 [CmdletBinding()]
 param(
-    [string]$Subject = "CN=Avatar Studio Dev",
+    [string]$Subject = "CN=OpenStage Dev",
     [string]$Out     = "$env:USERPROFILE\.avatar_studio\dev-cert.pfx",
     [string]$Password = $env:AVATAR_STUDIO_PFX_PASS,
     [int]   $Years    = 3

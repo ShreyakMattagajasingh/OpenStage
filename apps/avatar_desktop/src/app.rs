@@ -1,4 +1,4 @@
-//! winit `ApplicationHandler` for Avatar Studio.
+//! winit `ApplicationHandler` for OpenStage.
 //!
 //! Two render modes:
 //!   * **Avatar mode** (a body asset is equipped) â€” multiple slots stack on
@@ -2533,7 +2533,7 @@ impl App {
         };
         let script = router.export_history_as_script(HistoryExportOptions {
             name: "exported_history".into(),
-            description: "Exported from Avatar Studio command history".into(),
+            description: "Exported from OpenStage command history".into(),
         });
         let out_dir = self.paths.debug_screenshots_dir();
         let path = out_dir.join("exported_script.json");

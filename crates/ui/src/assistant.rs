@@ -269,68 +269,70 @@ fn draw_model_header(
 // ── History ──────────────────────────────────────────────────────────────
 
 fn draw_history(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option<SidePanelAction>) {
-    egui::ScrollArea::vertical()
+    // An empty chat shows the welcome card from its top; a conversation
+    // follows its newest message.
+    let empty = status.ai_messages.is_empty() && !status.ai_loading;
+    let mut area = egui::ScrollArea::vertical()
         .id_salt("ai-chat-history")
-        .stick_to_bottom(true)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = space::S2;
-            if status.ai_messages.is_empty() && !status.ai_loading {
-                draw_welcome(ui, status);
-            }
-            let max_bubble = (ui.available_width() * 0.88).max(120.0);
-            for (role, content) in &status.ai_messages {
-                bubble(ui, role == "user", content, max_bubble);
-            }
-            if status.ai_loading {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
-                    let what = if status.ai_activity.is_empty() {
-                        "Thinking…"
-                    } else {
-                        status.ai_activity.as_str()
-                    };
-                    components::hint(ui, what);
-                    if components::secondary_button(ui, icons::X, "Stop")
-                        .on_hover_text("Stop the assistant; edits already made stay (use Undo)")
-                        .clicked()
-                    {
-                        *action = Some(SidePanelAction::AiCancel);
-                    }
-                });
-            }
+        .stick_to_bottom(!empty)
+        .auto_shrink([false, false]);
+    if empty {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = space::S2;
+        if empty {
+            draw_welcome(ui, status);
+        }
+        let max_bubble = (ui.available_width() * 0.88).max(120.0);
+        for (role, content) in &status.ai_messages {
+            bubble(ui, role == "user", content, max_bubble);
+        }
+        if status.ai_loading {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                let what = if status.ai_activity.is_empty() {
+                    "Thinking…"
+                } else {
+                    status.ai_activity.as_str()
+                };
+                components::hint(ui, what);
+                if components::secondary_button(ui, icons::X, "Stop")
+                    .on_hover_text("Stop the assistant; edits already made stay (use Undo)")
+                    .clicked()
+                {
+                    *action = Some(SidePanelAction::AiCancel);
+                }
+            });
+        }
 
-            if let Some(notice) = &status.ai_notice {
-                components::card(
-                    ui,
-                    TOKENS.success.gamma_multiply(0.10),
-                    TOKENS.success.gamma_multiply(0.5),
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(icons::CHECK_CIRCLE).color(TOKENS.success));
-                            ui.label(RichText::new(notice).color(TOKENS.text));
-                        });
-                        if status.ai_notice_can_undo {
-                            ui.add_space(space::S1);
-                            if components::secondary_button(
-                                ui,
-                                icons::ARROW_COUNTER_CLOCKWISE,
-                                "Undo",
-                            )
+        if let Some(notice) = &status.ai_notice {
+            components::card(
+                ui,
+                TOKENS.success.gamma_multiply(0.10),
+                TOKENS.success.gamma_multiply(0.5),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(icons::CHECK_CIRCLE).color(TOKENS.success));
+                        ui.label(RichText::new(notice).color(TOKENS.text));
+                    });
+                    if status.ai_notice_can_undo {
+                        ui.add_space(space::S1);
+                        if components::secondary_button(ui, icons::ARROW_COUNTER_CLOCKWISE, "Undo")
                             .on_hover_text("Undo what the assistant just applied")
                             .clicked()
-                            {
-                                *action = Some(SidePanelAction::AiUndoApplied);
-                            }
+                        {
+                            *action = Some(SidePanelAction::AiUndoApplied);
                         }
-                    },
-                );
-            }
+                    }
+                },
+            );
+        }
 
-            if let Some(err) = &status.ai_last_error {
-                error_card(ui, &format!("Error: {err}"));
-            }
-        });
+        if let Some(err) = &status.ai_last_error {
+            error_card(ui, &format!("Error: {err}"));
+        }
+    });
 }
 
 fn draw_welcome(ui: &mut egui::Ui, status: &SidePanelStatus) {

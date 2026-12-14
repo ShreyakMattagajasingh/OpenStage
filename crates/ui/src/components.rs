@@ -1,4 +1,4 @@
-//! Reusable UI components for the Avatar Studio panels.
+//! Reusable UI components for the OpenStage panels.
 //!
 //! Every control here uses the sizes in [`crate::theme::size`] so rows,
 //! buttons and fields line up across panels.

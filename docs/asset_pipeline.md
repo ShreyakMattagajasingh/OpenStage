@@ -1,6 +1,6 @@
 # Asset Pipeline
 
-Avatar Studio keeps authored/sample assets under `assets/processed/` and mirrors
+OpenStage keeps authored/sample assets under `assets/processed/` and mirrors
 their metadata into `user_data/asset_catalog.sqlite` at app startup.
 
 ## Layout

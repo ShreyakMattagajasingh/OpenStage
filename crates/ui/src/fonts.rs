@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn inter_still_covers_text() {
         let inter = ab_glyph::FontRef::try_from_slice(INTER).expect("inter parses");
-        for ch in "Avatar Studio 0123456789 ×°…—".chars() {
+        for ch in "OpenStage Avatar 0123456789 ×°…—".chars() {
             assert_ne!(inter.glyph_id(ch).0, 0, "Inter lost {ch:?}");
         }
     }

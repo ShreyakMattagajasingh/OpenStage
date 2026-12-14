@@ -1,4 +1,4 @@
-//! Logical scene graph for Avatar Studio.
+//! Logical scene graph for OpenStage.
 //!
 //! This crate is intentionally renderer-free. It gives commands, tests, and
 //! future agent integrations stable object IDs and JSON-friendly scene data.

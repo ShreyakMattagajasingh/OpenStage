@@ -179,7 +179,7 @@ fn brand(ui: &mut egui::Ui, show_text: bool) {
     );
     if show_text {
         ui.label(
-            RichText::new("Avatar Studio")
+            RichText::new("OpenStage")
                 .size(text::BODY + 1.0)
                 .strong()
                 .color(TOKENS.text),

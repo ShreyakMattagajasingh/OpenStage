@@ -1,24 +1,24 @@
 <?xml version="1.0" encoding="windows-1252"?>
 <!--
-  Avatar Studio MSI definition. Per-user install (no admin).
+  OpenStage MSI definition. Per-user install (no admin).
   Build via `tools/build_installer.ps1`.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
     <Product
         Id="*"
-        Name="Avatar Studio"
+        Name="OpenStage"
         UpgradeCode="A03A4F71-3E1E-4D4E-95E0-9C9D2B4A1A7C"
-        Manufacturer="Avatar Studio Team"
+        Manufacturer="OpenStage Team"
         Language="1033"
         Codepage="1252"
         Version="$(var.Version)">
 
         <Package
             Id="*"
-            Keywords="Avatar Studio Installer"
-            Description="Avatar Studio $(var.Version) Installer"
-            Manufacturer="Avatar Studio Team"
+            Keywords="OpenStage Installer"
+            Description="OpenStage $(var.Version) Installer"
+            Manufacturer="OpenStage Team"
             InstallerVersion="450"
             Languages="1033"
             Compressed="yes"
@@ -27,7 +27,7 @@
 
         <MajorUpgrade
             Schedule="afterInstallInitialize"
-            DowngradeErrorMessage="A newer version of Avatar Studio is already installed." />
+            DowngradeErrorMessage="A newer version of OpenStage is already installed." />
 
         <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" CompressionLevel="high" />
 
@@ -49,7 +49,7 @@
                 </Directory>
             </Directory>
             <Directory Id="ProgramMenuFolder">
-                <Directory Id="ShortcutFolder" Name="Avatar Studio" />
+                <Directory Id="ShortcutFolder" Name="OpenStage" />
             </Directory>
         </Directory>
 
@@ -60,7 +60,7 @@
                       KeyPath="yes" />
                 <Shortcut Id="StartMenuShortcut"
                           Directory="ShortcutFolder"
-                          Name="Avatar Studio"
+                          Name="OpenStage"
                           WorkingDirectory="INSTALLDIR"
                           Icon="ProductIcon.ico"
                           IconIndex="0"
@@ -89,7 +89,7 @@
             </Component>
         </DirectoryRef>
 
-        <Feature Id="Main" Title="Avatar Studio" Level="1" Display="expand"
+        <Feature Id="Main" Title="OpenStage" Level="1" Display="expand"
                  ConfigurableDirectory="INSTALLDIR">
             <ComponentRef Id="AvatarDesktopExe" />
             <ComponentRef Id="AssetBuilderExe" />

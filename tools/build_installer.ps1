@@ -1,4 +1,4 @@
-# Avatar Studio - build the Windows MSI installer.
+# OpenStage - build the Windows MSI installer.
 #
 # Pipeline:
 #   1. cargo build --release  (both binaries)

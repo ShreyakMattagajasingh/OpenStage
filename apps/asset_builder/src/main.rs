@@ -28,7 +28,7 @@ use validate::run_validate;
 #[derive(Parser)]
 #[command(
     name = "asset_builder",
-    about = "Avatar Studio asset import/validation tool"
+    about = "OpenStage asset import/validation tool"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -52,7 +52,7 @@ enum Cmd {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
-    /// (Re)generate the Avatar Studio app icon at `assets/icon/avatar_studio.ico`.
+    /// (Re)generate the OpenStage app icon at `assets/icon/avatar_studio.ico`.
     GenIcon {
         /// Override the output path.
         #[arg(long)]

@@ -1,4 +1,4 @@
-# Avatar Studio
+# OpenStage
 
 In-house desktop avatar creator. Stylized 3D characters, in-house engine, no Unity/Unreal/Godot.
 

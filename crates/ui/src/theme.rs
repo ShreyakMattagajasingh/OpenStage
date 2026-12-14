@@ -1,4 +1,4 @@
-//! Crisp monochrome theme tokens for Avatar Studio.
+//! Crisp monochrome theme tokens for OpenStage.
 //!
 //! High-contrast near-black + neutral greys with a bright near-white accent —
 //! a clean, geometric, monochrome look. No coloured chrome: colour is reserved

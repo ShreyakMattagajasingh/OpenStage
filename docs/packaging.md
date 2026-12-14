@@ -17,7 +17,7 @@ Contents:
 | `assets/processed/**` | `%LOCALAPPDATA%\Programs\AvatarStudio\assets\processed\` |
 | `assets/icon/avatar_studio.ico` | `%LOCALAPPDATA%\Programs\AvatarStudio\assets\icon\` |
 | `LICENSE.rtf`         | `%LOCALAPPDATA%\Programs\AvatarStudio\` |
-| Start Menu shortcut   | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Avatar Studio\Avatar Studio.lnk` |
+| Start Menu shortcut   | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\OpenStage\OpenStage.lnk` |
 
 User-writable runtime data is **never** in the install dir. It lives at:
 
@@ -71,7 +71,7 @@ Env overrides win over everything:
    ```
    Writes `%USERPROFILE%\.avatar_studio\dev-cert.pfx` with a self-signed
    code-signing cert valid for 3 years. The cert subject is
-   `CN=Avatar Studio Dev`.
+   `CN=OpenStage Dev`.
 
 ## Building the MSI
 
@@ -156,7 +156,7 @@ AzureSignTool sign `
 2. Double-click → SmartScreen warns → **Run anyway**.
 3. The WiX Minimal UI shows, click through, install completes (no UAC).
 4. Verify:
-   - Start Menu has "Avatar Studio".
+   - Start Menu has "OpenStage".
    - Launching the shortcut opens the app.
    - Default body loads; asset list populates from the bundled
      `assets/processed/` directory.

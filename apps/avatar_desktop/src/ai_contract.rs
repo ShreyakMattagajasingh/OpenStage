@@ -685,7 +685,7 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
 
     // ── Role ──────────────────────────────────────────────────────────────────
     out.push_str(
-        "You are an AI assistant embedded in OpenStage Avatar Studio — a desktop \
+        "You are an AI assistant embedded in OpenStage — a desktop \
         3D model editor. You help the user design, customise, sculpt and animate their \
         model, and you act through TOOLS (function calls): you can look at the model, \
         edit it, play animations, find and download models, and export. You may answer \

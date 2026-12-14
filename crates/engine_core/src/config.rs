@@ -58,7 +58,7 @@ impl Default for Config {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             window: WindowConfig {
-                title: "Avatar Studio".into(),
+                title: "OpenStage".into(),
                 // Stage 20: widened from 1340 to 1480 to accommodate the
                 // new right-side Inspector panel (280 px) while leaving the
                 // scene viewport ~900 px wide.
@@ -144,6 +144,10 @@ impl Config {
                         )));
                     }
                 };
+                // The app was renamed; keep a custom title, update the old default.
+                if cfg.window.title == "Avatar Studio" {
+                    cfg.window.title = Config::default().window.title;
+                }
                 if cfg.window.width == 0 || cfg.window.height == 0 {
                     cfg.window.width = 1280;
                     cfg.window.height = 720;
@@ -229,7 +233,21 @@ mod tests {
         let loaded = Config::load_or_default(&path).unwrap();
         assert_eq!(loaded.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(loaded.editor.last_mode, EditorMode::Character);
+        assert_eq!(loaded.window.title, "OpenStage");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn renamed_default_title_is_updated_but_custom_title_kept() {
+        for (saved, expected) in [("Avatar Studio", "OpenStage"), ("My editor", "My editor")] {
+            let path = temp_path("title");
+            let mut cfg = Config::default();
+            cfg.window.title = saved.into();
+            cfg.save(&path).unwrap();
+            let loaded = Config::load_or_default(&path).unwrap();
+            assert_eq!(loaded.window.title, expected);
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]
