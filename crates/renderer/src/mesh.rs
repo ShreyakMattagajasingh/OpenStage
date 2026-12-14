@@ -108,6 +108,19 @@ pub fn patch_positions(vertices: &mut [Vertex], positions: &[[f32; 3]]) -> bool 
     true
 }
 
+/// Overwrite each vertex's `joints` / `weights`. Returns `false` (no
+/// mutation) when a length differs.
+pub fn patch_skin(vertices: &mut [Vertex], joints: &[[u32; 4]], weights: &[[f32; 4]]) -> bool {
+    if joints.len() != vertices.len() || weights.len() != vertices.len() {
+        return false;
+    }
+    for ((v, j), w) in vertices.iter_mut().zip(joints).zip(weights) {
+        v.joints = *j;
+        v.weights = *w;
+    }
+    true
+}
+
 pub struct Mesh {
     pub vbuf: wgpu::Buffer,
     pub ibuf: wgpu::Buffer,
@@ -187,6 +200,21 @@ impl Mesh {
         }
         queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.cpu_vertices));
         self.bbox = Aabb::from_vertices(&self.cpu_vertices);
+        true
+    }
+
+    /// Replace every vertex's skin influences (palette slots + weights) and
+    /// re-upload. Returns `false` (no-op) on a length mismatch.
+    pub fn update_skin(
+        &mut self,
+        queue: &wgpu::Queue,
+        joints: &[[u32; 4]],
+        weights: &[[f32; 4]],
+    ) -> bool {
+        if !patch_skin(&mut self.cpu_vertices, joints, weights) {
+            return false;
+        }
+        queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.cpu_vertices));
         true
     }
 

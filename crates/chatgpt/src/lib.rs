@@ -16,6 +16,10 @@
 //!   cross-process lock file and persisted atomically.
 //! * Inference uses `POST /v1/responses` with `store:false, stream:true`;
 //!   success only on `response.completed`.
+//! * [`ChatGpt::respond_with_tools`] adds Responses function tools: it sends
+//!   `tools`, runs each `function_call` the model streams through a caller
+//!   closure, sends the `function_call_output` items back and repeats until
+//!   the model answers in text (with a step limit and cancellation).
 //!
 //! Everything is blocking and meant to run on a worker `std::thread`. A
 //! [`ChatGpt`] is `Send + Sync`; wrap it in an `Arc` to share it.
@@ -41,9 +45,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use browser::open_system_browser;
-pub use client::{Account, ChatGpt, SignOutReport};
+pub use client::{Account, ChatGpt, SignOutReport, ToolRun};
 pub use error::{ApiError, ApiErrorKind, Error};
 pub use responses::{default_model, ChatMessage, Model, Role};
+pub use sse::FunctionCall;
 
 /// `client_id` sent on the first sign-in, before OpenAI issues a real one.
 pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";

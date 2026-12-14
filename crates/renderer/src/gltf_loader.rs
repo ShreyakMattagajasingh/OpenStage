@@ -19,7 +19,7 @@ use std::path::Path;
 
 use animation::{
     model_part, part_palette_slot, AnimationChannel, AnimationClip, BoneIndex, Interpolation,
-    Keyframe, ModelPart, PrimitiveSpan, Skeleton, TransformTrack,
+    Keyframe, ModelPart, PartClip, PartRig, PrimitiveSpan, Skeleton, TransformTrack,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use glam::{Mat4, Quat, Vec3};
@@ -48,6 +48,10 @@ pub struct LoadedGlb {
     pub cpu_normals: Vec<[f32; 3]>,
     /// One entry per mesh node, in vertex-buffer order.
     pub parts: Vec<ModelPart>,
+    /// Segments / pivots / weights from a generic (non-avatar) skin.
+    pub rig: PartRig,
+    /// Animations that move rigid parts or generic-skin joints.
+    pub part_clips: Vec<PartClip>,
 }
 
 /// Everything [`load_glb`] produces except the GPU buffers.
@@ -61,6 +65,12 @@ pub struct ParsedGlb {
     pub animation_clips: Vec<AnimationClip>,
     pub warnings: Vec<String>,
     pub parts: Vec<ModelPart>,
+    /// Segments / pivots / weights from a generic (non-avatar) skin, as the
+    /// app's `part.segment` would have made them. Default for other files.
+    pub rig: PartRig,
+    /// glTF animations that move rigid parts or generic-skin joints, as part
+    /// clips (avatar skeleton clips stay in `animation_clips`).
+    pub part_clips: Vec<PartClip>,
 }
 
 impl ParsedGlb {
@@ -86,6 +96,8 @@ impl ParsedGlb {
             cpu_uvs: self.vertices.iter().map(|v| v.uv).collect(),
             cpu_normals: self.vertices.iter().map(|v| v.normal).collect(),
             parts: self.parts,
+            rig: self.rig,
+            part_clips: self.part_clips,
         }
     }
 }
@@ -226,7 +238,7 @@ fn part_base_name(
         .unwrap_or_else(|| format!("part_{}", node.index()))
 }
 
-fn unique_name(base: String, taken: &mut HashSet<String>) -> String {
+pub(crate) fn unique_name(base: String, taken: &mut HashSet<String>) -> String {
     if taken.insert(base.clone()) {
         return base;
     }
@@ -288,7 +300,15 @@ pub fn parse_document(
     let mut primitive_count = 0usize;
     let mut base_color_image: Option<DynamicImage> = None;
     let mut warnings = Vec::new();
-    let skeleton = Skeleton::from_gltf(document, buffers).context("parse skeleton")?;
+    let nodes = crate::gltf_rig::Nodes::read(document);
+    let generic = crate::gltf_rig::find_generic_skin(document, buffers, &nodes)?;
+    let skeleton = if generic.is_some() {
+        None
+    } else {
+        Skeleton::from_gltf(document, buffers).context("parse skeleton")?
+    };
+    // Vertices of generic-skin primitives: (vertex, raw skin joints, weights).
+    let mut generic_raw: Vec<(usize, [u32; 4], [f32; 4])> = Vec::new();
     if let Some(skeleton) = skeleton.as_ref() {
         warnings.extend(skeleton.warnings.iter().cloned());
     }
@@ -301,7 +321,18 @@ pub fn parse_document(
         let part_slot = part_palette_slot(parts.len());
         let part_start = vertices.len();
         let mut spans: Vec<PrimitiveSpan> = Vec::new();
-        let flip_winding = instance.world.determinant() < 0.0;
+        let instance_generic = generic.as_ref().filter(|g| {
+            instance
+                .node
+                .as_ref()
+                .and_then(|n| n.skin())
+                .is_some_and(|s| s.index() == g.index)
+        });
+        let bake_world = match instance_generic {
+            Some(g) => g.common.unwrap_or(Mat4::IDENTITY),
+            None => instance.world,
+        };
+        let flip_winding = bake_world.determinant() < 0.0;
 
         for primitive in instance.mesh.primitives() {
             if primitive.mode() != gltf::mesh::Mode::Triangles {
@@ -345,6 +376,24 @@ pub fn parse_document(
                 (None, None) => false,
                 _ => bail!("primitive has only one of JOINTS_0 / WEIGHTS_0"),
             };
+            if let Some(g) = instance_generic {
+                let (Some(joints), Some(weights)) = (raw_joints.as_ref(), raw_weights.as_ref())
+                else {
+                    bail!("a mesh bound to a skin has no JOINTS_0 / WEIGHTS_0");
+                };
+                if joints.len() != positions.len() || weights.len() != positions.len() {
+                    bail!("skin attribute count mismatch");
+                }
+                validate_joint_indices(joints, g.joints.len())?;
+                let vbase = vertices.len();
+                for (i, (j, w)) in joints.iter().zip(weights).enumerate() {
+                    let (w, changed) = normalize_skin_weights(*w)
+                        .ok_or_else(|| anyhow!("skinned vertex has zero total weight"))?;
+                    normalized_any_weights |= changed;
+                    generic_raw.push((vbase + i, *j, w));
+                }
+            }
+            let primitive_is_skinned = primitive_is_skinned && instance_generic.is_none();
             if let Some(previous) = mesh_skinning {
                 if previous != primitive_is_skinned {
                     bail!("merged GLB meshes must not mix skinned and static primitives");
@@ -393,7 +442,18 @@ pub fn parse_document(
             };
 
             let vbase = vertices.len() as u32;
-            let world = instance.world;
+            let world = bake_world;
+            // A generic skin whose joints disagree at bind time: bake each
+            // vertex with its own blended bind matrix.
+            let per_vertex: Option<Vec<Mat4>> =
+                instance_generic.filter(|g| g.common.is_none()).map(|g| {
+                    generic_raw[generic_raw.len() - positions.len()..]
+                        .iter()
+                        .map(|(_, j, w)| {
+                            (0..4).fold(Mat4::ZERO, |m, k| m + g.bind[j[k] as usize] * w[k])
+                        })
+                        .collect()
+                });
             vertices.extend(
                 positions
                     .iter()
@@ -401,10 +461,12 @@ pub fn parse_document(
                     .zip(uvs.iter())
                     .zip(joints.iter())
                     .zip(weights.iter())
-                    .map(|((((p, n), uv), joints), weights)| {
+                    .enumerate()
+                    .map(|(i, ((((p, n), uv), joints), weights))| {
+                        let m = per_vertex.as_ref().map_or(&world, |m| &m[i]);
                         Vertex::skinned(
-                            model_part::bake_position(&world, *p),
-                            model_part::bake_normal(&world, *n),
+                            model_part::bake_position(m, *p),
+                            model_part::bake_normal(m, *n),
                             *uv,
                             *joints,
                             *weights,
@@ -483,8 +545,8 @@ pub fn parse_document(
             node: instance.node.as_ref().map(|n| n.index()),
             mesh: instance.mesh.index(),
             vertex_range: part_start..vertices.len(),
-            world: instance.world,
-            skinned: instance.skinned,
+            world: bake_world,
+            skinned: instance.skinned && instance_generic.is_none(),
             bounds_min,
             bounds_max,
             primitives: spans,
@@ -506,6 +568,51 @@ pub fn parse_document(
     }
     let animation_clips = if let Some(skeleton) = skeleton.as_ref() {
         parse_animation_clips(document, buffers, skeleton, &mut warnings)?
+    } else {
+        Vec::new()
+    };
+    let mut rig = PartRig::default();
+    let mut drivers: Vec<Option<usize>> = parts
+        .iter()
+        .map(|p| if p.skinned { None } else { p.node })
+        .collect();
+    if let Some(g) = generic.as_ref() {
+        let mut mapping = crate::gltf_rig::build_rig(
+            document,
+            &nodes,
+            g,
+            &parts,
+            &mut taken_names,
+            &mut warnings,
+        );
+        let skin = crate::gltf_rig::finish_skin(&mut mapping, &parts, &generic_raw, vertices.len());
+        for (v, (j, w)) in vertices.iter_mut().zip(skin) {
+            v.joints = j;
+            v.weights = w;
+        }
+        rig = mapping.rig;
+        drivers = mapping.drivers;
+    }
+    let part_clips = if skeleton.is_none() {
+        let rig_parts = rig.parts(&parts);
+        let list: Vec<(String, Option<usize>)> = rig_parts
+            .iter()
+            .map(|p| {
+                let parent = p
+                    .parent
+                    .as_ref()
+                    .and_then(|n| rig_parts.iter().position(|q| q.name == *n));
+                (p.name.clone(), parent)
+            })
+            .collect();
+        crate::gltf_rig::import_part_clips(
+            document,
+            buffers,
+            &nodes,
+            &list,
+            &drivers,
+            &mut warnings,
+        )
     } else {
         Vec::new()
     };
@@ -533,6 +640,8 @@ pub fn parse_document(
         animation_clips,
         warnings,
         parts,
+        rig,
+        part_clips,
     })
 }
 

@@ -131,6 +131,10 @@ impl DryRunBatchReport {
 pub struct BatchContext {
     /// Part clips that exist after the steps recorded so far.
     pub part_clip_ids: Vec<String>,
+    /// Parts earlier `part.segment` steps create.
+    pub added_parts: Vec<String>,
+    /// Parts earlier `part.merge` steps remove.
+    pub removed_parts: Vec<String>,
 }
 
 impl BatchContext {
@@ -138,6 +142,8 @@ impl BatchContext {
     pub fn new<R: crate::CommandRuntime>(runtime: &R) -> Self {
         Self {
             part_clip_ids: runtime.part_clip_ids(),
+            added_parts: Vec::new(),
+            removed_parts: Vec::new(),
         }
     }
 
@@ -148,10 +154,23 @@ impl BatchContext {
         payload: &crate::CommandPayload,
     ) -> DryRunReport {
         use crate::CommandPayload;
+        let pending = |part: &str| self.added_parts.iter().any(|p| p == part);
         let validation = match payload {
-            CommandPayload::AnimationCreatePartClip(p) => {
-                runtime.validate_animation_create_part_clip(p, &self.part_clip_ids)
+            CommandPayload::AnimationCreatePartClip(p) => runtime
+                .validate_animation_create_part_clip_after(
+                    p,
+                    &self.part_clip_ids,
+                    &self.added_parts,
+                    &self.removed_parts,
+                ),
+            // A part an earlier step creates can't be judged against the
+            // model yet: check the payload alone (the grouped apply is all or
+            // nothing, so a real problem still stops the whole proposal).
+            CommandPayload::PartSegment(p) if pending(&p.part) => {
+                crate::parts::segment_basic_validation(p)
             }
+            CommandPayload::PartSetPivot(p) if pending(&p.part) => p.basic_validation(),
+            CommandPayload::PartMerge(p) if pending(&p.part) => crate::ValidationResult::valid(),
             CommandPayload::AnimationDeletePartClip(p) => {
                 runtime.validate_animation_delete_part_clip(p, &self.part_clip_ids)
             }
@@ -172,6 +191,16 @@ impl BatchContext {
             CommandPayload::AnimationCreatePartClip(p) => self.part_clip_ids.push(p.clip_id()),
             CommandPayload::AnimationDeletePartClip(p) => {
                 self.part_clip_ids.retain(|id| *id != p.clip_id)
+            }
+            CommandPayload::PartSegment(p) => {
+                for spec in &p.into {
+                    self.removed_parts.retain(|n| *n != spec.name);
+                    self.added_parts.push(spec.name.clone());
+                }
+            }
+            CommandPayload::PartMerge(p) => {
+                self.added_parts.retain(|n| *n != p.part);
+                self.removed_parts.push(p.part.clone());
             }
             _ => {}
         }

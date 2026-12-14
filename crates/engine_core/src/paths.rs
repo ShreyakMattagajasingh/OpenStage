@@ -58,6 +58,14 @@ impl ResolvedPaths {
     pub fn exports_dir(&self) -> PathBuf {
         self.user_data.join("exports")
     }
+    /// Projects saved by the AI tools (`save_project`).
+    pub fn projects_dir(&self) -> PathBuf {
+        self.user_data.join("projects")
+    }
+    /// One conversation file per model (the assistant's chats).
+    pub fn chats_dir(&self) -> PathBuf {
+        self.user_data.join("chats")
+    }
     pub fn debug_screenshots_dir(&self) -> PathBuf {
         self.user_data.join("debug_screenshots")
     }

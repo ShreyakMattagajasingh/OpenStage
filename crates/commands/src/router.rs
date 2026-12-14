@@ -941,6 +941,24 @@ mod tests {
             payload.validation(&names, existing_ids)
         }
 
+        fn validate_animation_create_part_clip_after(
+            &self,
+            payload: &AnimationCreatePartClipPayload,
+            existing_ids: &[String],
+            added_parts: &[String],
+            removed_parts: &[String],
+        ) -> ValidationResult {
+            let names: Vec<&str> = self
+                .state
+                .parts
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| !removed_parts.iter().any(|r| r == n))
+                .chain(added_parts.iter().map(String::as_str))
+                .collect();
+            payload.validation(&names, existing_ids)
+        }
+
         fn animation_create_part_clip(
             &mut self,
             payload: &AnimationCreatePartClipPayload,
@@ -2519,6 +2537,110 @@ mod tests {
         assert!(runtime.state.part_clips.is_empty());
     }
 
+    fn segment(part: &str, into: &[&str]) -> CommandPayload {
+        let into: Vec<serde_json::Value> = into
+            .iter()
+            .map(|n| {
+                serde_json::json!({ "name": n, "select": { "include": [
+                { "halfSpace": { "point": [0, 1, 0], "normal": [0, 1, 0] } } ] } })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "type": "part.segment", "data": { "part": part, "into": into }
+        }))
+        .unwrap()
+    }
+
+    fn clip_on(name: &str, part: &str) -> CommandPayload {
+        CommandPayload::AnimationCreatePartClip(
+            serde_json::from_value(serde_json::json!({
+                "name": name, "durationSeconds": 1.0, "looping": true,
+                "tracks": [ { "kind": "rotate", "part": part, "pivot": [0, 1, 0],
+                              "keys": [ { "time": 0, "eulerDegrees": [0, 0, 0] },
+                                        { "time": 0.5, "eulerDegrees": [25, 0, 0] } ] } ]
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn segment_payloads_parse_and_validate() {
+        let payload = segment("blades_0", &["tip"]);
+        assert_eq!(payload.name(), CommandName::PartSegment);
+        assert_eq!(payload.name().as_str(), "part.segment");
+        let runtime = helicopter_runtime();
+        let router: CommandRouter<MemoryState> = CommandRouter::default();
+        assert!(router.validate(&runtime, &env(payload)).valid);
+        // Basic checks hold in every runtime.
+        let bad = |v: serde_json::Value| {
+            let payload: CommandPayload = serde_json::from_value(v).unwrap();
+            !router.validate(&runtime, &env(payload)).valid
+        };
+        assert!(bad(
+            serde_json::json!({ "type": "part.segment", "data": { "part": "a", "into": [] } })
+        ));
+        assert!(bad(
+            serde_json::json!({ "type": "part.segment", "data": { "part": "a",
+            "into": [ { "name": "has space", "select": {} } ] } })
+        ));
+        assert!(bad(
+            serde_json::json!({ "type": "part.segment", "data": { "part": "a",
+            "into": [ { "name": "b", "select": { "include": [ { "sphere": { "center": [0, 0, 0], "radius": -1 } } ] } } ] } })
+        ));
+        assert!(bad(
+            serde_json::json!({ "type": "part.segment", "data": { "part": "a", "blendWidth": -0.1,
+            "into": [ { "name": "b", "select": {} } ] } })
+        ));
+        assert!(bad(
+            serde_json::json!({ "type": "part.set_pivot", "data": { "part": "a", "pivot": [0, 1e39, 0] } })
+        ));
+        let pivot: CommandPayload = serde_json::from_value(serde_json::json!({
+            "type": "part.set_pivot", "data": { "part": "a", "pivot": [0, 1, 0] } }))
+        .unwrap();
+        assert_eq!(pivot.name().as_str(), "part.set_pivot");
+        let merge: CommandPayload = serde_json::from_value(serde_json::json!({
+            "type": "part.merge", "data": { "part": "a" } }))
+        .unwrap();
+        assert_eq!(merge.name().as_str(), "part.merge");
+        assert!(serde_json::from_value::<CommandPayload>(serde_json::json!({
+            "type": "part.set_pivot", "data": { "part": "a", "pivot": [0, 1, 0], "hinge": true } }))
+        .is_err());
+    }
+
+    #[test]
+    fn dry_run_batch_knows_parts_that_earlier_steps_create() {
+        let runtime = helicopter_runtime();
+        let router: CommandRouter<MemoryState> = CommandRouter::default();
+        // A clip on a part that does not exist yet is invalid on its own …
+        let alone = router.dry_run_batch(&runtime, &script_of(vec![clip_on("Quack", "head")]));
+        assert!(!alone.valid);
+        // … and valid after the step that creates it, also two levels deep.
+        let report = router.dry_run_batch(
+            &runtime,
+            &script_of(vec![
+                segment("body", &["head"]),
+                segment("head", &["lower_beak"]),
+                clip_on("Quack", "lower_beak"),
+                clip_on("Nod", "head"),
+            ]),
+        );
+        assert!(report.valid, "{report:#?}");
+        // A merged part is gone for later steps.
+        let merged: CommandPayload = serde_json::from_value(serde_json::json!({
+            "type": "part.merge", "data": { "part": "head" } }))
+        .unwrap();
+        let report = router.dry_run_batch(
+            &runtime,
+            &script_of(vec![
+                segment("body", &["head"]),
+                merged,
+                clip_on("Nod", "head"),
+            ]),
+        );
+        assert!(!report.valid);
+        assert!(!report.reports[2].valid);
+    }
+
     #[test]
     fn execute_group_is_one_undo_step() {
         let mut runtime = helicopter_runtime();
@@ -2734,6 +2856,9 @@ impl<S: Clone> CommandRouter<S> {
             }
             CommandPayload::PartPlace(payload) => runtime.validate_part_place(payload),
             CommandPayload::PartReset(payload) => runtime.validate_part_reset(payload),
+            CommandPayload::PartSegment(payload) => runtime.validate_part_segment(payload),
+            CommandPayload::PartSetPivot(payload) => runtime.validate_part_set_pivot(payload),
+            CommandPayload::PartMerge(payload) => runtime.validate_part_merge(payload),
             CommandPayload::AnimationCreatePartClip(payload) => {
                 runtime.validate_animation_create_part_clip(payload, &runtime.part_clip_ids())
             }
@@ -3013,6 +3138,9 @@ impl<S: Clone> CommandRouter<S> {
                     }
                     CommandPayload::PartPlace(payload) => runtime.part_place(payload)?,
                     CommandPayload::PartReset(payload) => runtime.part_reset(payload)?,
+                    CommandPayload::PartSegment(payload) => runtime.part_segment(payload)?,
+                    CommandPayload::PartSetPivot(payload) => runtime.part_set_pivot(payload)?,
+                    CommandPayload::PartMerge(payload) => runtime.part_merge(payload)?,
                     CommandPayload::AnimationCreatePartClip(payload) => {
                         runtime.animation_create_part_clip(payload)?
                     }

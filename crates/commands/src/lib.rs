@@ -30,8 +30,9 @@ pub use dry_run::{BatchContext, DryRunBatchReport, DryRunReport, PredictedChange
 pub use error::CommandError;
 pub use history::{CommandHistory, UndoRecord};
 pub use parts::{
-    part_clip_id, AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartPlacePayload,
-    PartResetPayload,
+    part_clip_id, segment_basic_validation, AnimationCreatePartClipPayload,
+    AnimationDeletePartClipPayload, PartMergePayload, PartPlacePayload, PartResetPayload,
+    PartSegmentPayload, PartSetPivotPayload,
 };
 pub use router::CommandRouter;
 pub use script::{

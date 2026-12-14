@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use ui::EditorMode;
 
 use crate::parts::{
-    AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartPlacePayload,
-    PartResetPayload,
+    AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartMergePayload,
+    PartPlacePayload, PartResetPayload, PartSegmentPayload, PartSetPivotPayload,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +86,12 @@ pub enum CommandName {
     PartPlace,
     #[serde(rename = "part.reset")]
     PartReset,
+    #[serde(rename = "part.segment")]
+    PartSegment,
+    #[serde(rename = "part.set_pivot")]
+    PartSetPivot,
+    #[serde(rename = "part.merge")]
+    PartMerge,
     #[serde(rename = "animation.create_part_clip")]
     AnimationCreatePartClip,
     #[serde(rename = "animation.delete_part_clip")]
@@ -146,6 +152,9 @@ impl CommandName {
             Self::MeshSculptRegion => "mesh.sculpt_region",
             Self::PartPlace => "part.place",
             Self::PartReset => "part.reset",
+            Self::PartSegment => "part.segment",
+            Self::PartSetPivot => "part.set_pivot",
+            Self::PartMerge => "part.merge",
             Self::AnimationCreatePartClip => "animation.create_part_clip",
             Self::AnimationDeletePartClip => "animation.delete_part_clip",
             Self::HistoryUndo => "history.undo",
@@ -268,6 +277,12 @@ pub enum CommandPayload {
     PartPlace(PartPlacePayload),
     #[serde(rename = "part.reset")]
     PartReset(PartResetPayload),
+    #[serde(rename = "part.segment")]
+    PartSegment(PartSegmentPayload),
+    #[serde(rename = "part.set_pivot")]
+    PartSetPivot(PartSetPivotPayload),
+    #[serde(rename = "part.merge")]
+    PartMerge(PartMergePayload),
     #[serde(rename = "animation.create_part_clip")]
     AnimationCreatePartClip(AnimationCreatePartClipPayload),
     #[serde(rename = "animation.delete_part_clip")]
@@ -328,6 +343,9 @@ impl CommandPayload {
             Self::MeshSculptRegion(_) => CommandName::MeshSculptRegion,
             Self::PartPlace(_) => CommandName::PartPlace,
             Self::PartReset(_) => CommandName::PartReset,
+            Self::PartSegment(_) => CommandName::PartSegment,
+            Self::PartSetPivot(_) => CommandName::PartSetPivot,
+            Self::PartMerge(_) => CommandName::PartMerge,
             Self::AnimationCreatePartClip(_) => CommandName::AnimationCreatePartClip,
             Self::AnimationDeletePartClip(_) => CommandName::AnimationDeletePartClip,
             Self::HistoryUndo => CommandName::HistoryUndo,

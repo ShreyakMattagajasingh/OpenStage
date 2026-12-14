@@ -748,6 +748,11 @@ mod tests {
             scale: 1.0,
             moved: true,
             movable: true,
+            parent: None,
+            depth: 0,
+            pivot: [0.0, 0.35, -0.69],
+            segment: false,
+            vertex_count: 336,
         }];
         status.selected_part = Some("blades_0".into());
         let ctx = Context::default();

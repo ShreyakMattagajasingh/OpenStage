@@ -1,12 +1,15 @@
 //! The AI assistant's plumbing: Sign in with ChatGPT (worker threads, never
-//! the UI thread), model choice, labelled renders of the model for the
-//! assistant to look at, and auto-applying safe proposals as one undo step.
+//! the UI thread), model choice, the per-model conversations, the
+//! tool-calling turn, and labelled renders of the model (the tools'
+//! `render_views` and `--capture-views`).
 //!
 //! Child module of `app`, so it works on `App`'s private state.
 
 use std::sync::Mutex;
 
 use commands::CommandName;
+
+use crate::segment_analysis;
 
 use super::*;
 
@@ -33,9 +36,23 @@ pub struct ChatGptState {
 
 /// One labelled render of the model for the assistant.
 pub struct AiView {
-    pub label: &'static str,
+    pub label: String,
     pub png: Vec<u8>,
 }
+
+/// Colour-coded overlays rendered for the assistant: `(label, yaw°, pitch°)`.
+const AI_OVERLAY_VIEWS: [(&str, f32, f32); 2] = [
+    (
+        "candidate regions, colour-coded and labelled (grey = no region) — camera on the +Z side, slightly above (+X to the right)",
+        0.0,
+        10.0,
+    ),
+    (
+        "candidate regions, colour-coded and labelled — three-quarter view from +X +Z, above",
+        45.0,
+        30.0,
+    ),
+];
 
 /// Viewpoints rendered for the assistant: `(label, yaw°, pitch°)`. Labels
 /// say where the camera is in model axes; the model's own front is for the
@@ -71,6 +88,9 @@ pub fn auto_applicable(name: CommandName) -> bool {
     matches!(
         name,
         CommandName::PartPlace
+            | CommandName::PartSegment
+            | CommandName::PartSetPivot
+            | CommandName::PartMerge
             | CommandName::AnimationCreatePartClip
             | CommandName::AnimationDeletePartClip
             | CommandName::MeshSculptRegion
@@ -318,8 +338,91 @@ impl App {
                 .capture_with_camera(size, &camera, false, None)
                 .and_then(|shot| encode_png(shot.width, shot.height, shot.pixels))
             {
-                Ok(png) => views.push(AiView { label, png }),
+                Ok(png) => views.push(AiView {
+                    label: label.to_string(),
+                    png,
+                }),
                 Err(e) => warn!(error = %e, "AI view render failed"),
+            }
+        }
+        views.extend(self.ai_overlay_views(size));
+        views
+    }
+
+    /// Model → clip matrix for a framing camera (what the GPU draws).
+    fn overlay_mvp(&self, yaw: f32, pitch: f32) -> Option<(Mat4, Vec3)> {
+        let camera = self.framing_camera(
+            1.0,
+            yaw.to_radians(),
+            pitch.to_radians(),
+            parts::TIGHT_FRAMING_MARGIN,
+        )?;
+        let forward = (camera.target - camera.eye()).normalize_or_zero();
+        let model_forward = self
+            .fit_matrix
+            .inverse()
+            .transform_vector3(forward)
+            .normalize_or_zero();
+        Some((camera.view_proj() * self.fit_matrix, model_forward))
+    }
+
+    /// CPU renders with the candidate regions (and, once the model has been
+    /// segmented, its parts blended by weight) colour-coded and labelled.
+    /// Static models only.
+    pub(super) fn ai_overlay_views(&self, size: u32) -> Vec<AiView> {
+        self.overlay_views(true, true, size, true)
+    }
+
+    /// The region overlays (`regions`) and / or the parts overlay (`parts`);
+    /// `number` prefixes the labels with their place after the plain views.
+    pub(super) fn overlay_views(
+        &self,
+        regions: bool,
+        parts: bool,
+        size: u32,
+        number: bool,
+    ) -> Vec<AiView> {
+        if self.mesh_parts.is_empty() || self.mesh_parts.iter().any(|p| p.skinned) {
+            return Vec::new();
+        }
+        let model = self.model_data();
+        let analysis = segment_analysis::analyze(&model);
+        let mut views = Vec::new();
+        let mut push = |label: String, image: image::RgbImage| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            if image.write_to(&mut out, image::ImageFormat::Png).is_ok() {
+                views.push(AiView {
+                    label,
+                    png: out.into_inner(),
+                });
+            }
+        };
+        if regions && !analysis.regions.is_empty() {
+            for (label, yaw, pitch) in AI_OVERLAY_VIEWS {
+                if let Some((mvp, light)) = self.overlay_mvp(yaw, pitch) {
+                    let (colors, labels) = analysis.region_colors(&model, Some(mvp));
+                    push(
+                        if number {
+                            format!("view {} — {label}", views_len_hint(label))
+                        } else {
+                            label.to_string()
+                        },
+                        segment_analysis::render_overlay(
+                            &model, &colors, &labels, mvp, light, size,
+                        ),
+                    );
+                }
+            }
+        }
+        if parts && self.editable_mesh.rig.is_segmented() {
+            if let Some((mvp, light)) = self.overlay_mvp(45.0, 30.0) {
+                let (colors, labels) = segment_analysis::part_colors(&model, Some(mvp));
+                push(
+                    "the current PARTS, colour-coded (blended colours = soft seams) — \
+                     three-quarter view from +X +Z, above"
+                        .to_string(),
+                    segment_analysis::render_overlay(&model, &colors, &labels, mvp, light, size),
+                );
             }
         }
         views
@@ -335,6 +438,13 @@ impl App {
             std::fs::write(&path, &view.png)?;
             written.push(path);
         }
+        // The labels, so a reader knows what each picture is.
+        let labels: Vec<String> = written
+            .iter()
+            .zip(self.ai_view_labels())
+            .map(|(p, l)| format!("{}: {l}", p.display()))
+            .collect();
+        std::fs::write(dir.join("views.txt"), labels.join("\n"))?;
         let playing = self
             .playing_part_clip()
             .map(|clip| (clip.id.clone(), clip.duration_seconds));
@@ -347,8 +457,17 @@ impl App {
                     parts::ROOMY_FRAMING_MARGIN,
                 )
                 .ok_or_else(|| anyhow::anyhow!("no model to frame"))?;
-            // A few frames early on (rotors visibly turned) plus middle and end.
-            for time in [0.0, 0.03, 0.06, duration * 0.5, duration] {
+            // A few frames early on (rotors visibly turned), quarter points
+            // (a hinge at its widest), middle and end.
+            for time in [
+                0.0,
+                0.03,
+                0.06,
+                duration * 0.25,
+                duration * 0.5,
+                duration * 0.75,
+                duration,
+            ] {
                 let palette = self
                     .part_clip(&clip_id)
                     .map(|clip| animation::part_skinning_palette(&self.part_matrices(clip, time)));
@@ -357,80 +476,248 @@ impl App {
                 std::fs::write(&path, encode_png(shot.width, shot.height, shot.pixels)?)?;
                 written.push(path);
             }
+            // Side view, framed tight, to judge details (a hinge, a seam).
+            if let Some(side) =
+                self.framing_camera(1.0, 0.0, 3f32.to_radians(), parts::TIGHT_FRAMING_MARGIN)
+            {
+                for time in [0.0, duration * 0.25, duration * 0.5] {
+                    let palette = self.part_clip(&clip_id).map(|clip| {
+                        animation::part_skinning_palette(&self.part_matrices(clip, time))
+                    });
+                    let shot = self.capture_with_camera(512, &side, false, palette.as_ref())?;
+                    let path = dir.join(format!("{clip_id}_side_t{time:.2}.png"));
+                    std::fs::write(&path, encode_png(shot.width, shot.height, shot.pixels)?)?;
+                    written.push(path);
+                }
+            }
         }
         Ok(written)
     }
 
-    // ── Proposals ─────────────────────────────────────────────────────────────
+    // ── Conversations: one per model ──────────────────────────────────────────
 
-    /// The current proposal may run without an approval click.
-    pub(super) fn proposal_auto_applicable(&self) -> bool {
-        let Some(proposal) = self.current_ai_proposal() else {
-            return false;
+    /// The conversation key of the model on screen.
+    pub(super) fn current_chat_key(&self) -> String {
+        let id = match &self.model_source {
+            ModelSource::Asset(id) => ai_chat::ModelId::Asset(id),
+            ModelSource::File(path) => ai_chat::ModelId::File(path),
+            ModelSource::Generated => ai_chat::ModelId::Generated,
+            ModelSource::Placeholder => ai_chat::ModelId::None,
         };
-        !proposal.commands.is_empty()
-            && proposal.commands.iter().all(|s| auto_applicable(s.name))
-            && self.ai_proposal_dry_run.as_ref().is_some_and(|r| r.valid)
+        ai_chat::model_key(&id)
     }
 
-    /// Run the current proposal as one undo step. `auto` = applied without a
-    /// click (reported in the chat).
-    pub(super) fn apply_ai_proposal(&mut self, auto: bool) {
-        let Some(proposal) = self.current_ai_proposal().cloned() else {
-            return;
-        };
-        let envelopes: Vec<CommandEnvelope> = proposal
-            .commands
+    /// Name of the model on screen, for the chat header.
+    pub(super) fn current_chat_label(&self) -> String {
+        match &self.model_source {
+            ModelSource::Placeholder => "No model loaded".into(),
+            ModelSource::Generated => "AI-generated mesh".into(),
+            _ => self.ai_loaded_asset_name(),
+        }
+    }
+
+    /// Show the conversation of the model on screen (every frame, cheap):
+    /// when the model changed, the old chat is saved and the new model's is
+    /// loaded. A running turn keeps its chat until it ends.
+    pub(super) fn sync_ai_chat(&mut self) -> bool {
+        let key = self.current_chat_key();
+        let label = self.current_chat_label();
+        let switched = self.ai_chat.switch_to(&self.chat_store, &key, &label);
+        if switched {
+            // The notice and its Undo belong to the other model's chat.
+            self.ai_notice = None;
+            self.ai_notice_undo_len = None;
+            self.ai_notice_steps = 0;
+            self.ai_notice_labels.clear();
+        }
+        switched
+    }
+
+    /// The saved conversation of a project's model (project files carry it).
+    pub(super) fn project_chat(&self) -> Vec<crate::project::ProjectChatMessage> {
+        self.ai_chat
+            .messages
             .iter()
-            .map(|step| self.command(CommandSource::AiPrompt, step.payload.clone()))
+            .map(|m| crate::project::ProjectChatMessage {
+                role: m.role.as_str().to_string(),
+                text: m.content.clone(),
+            })
+            .collect()
+    }
+
+    /// Take the conversation stored in a project file for the model now on
+    /// screen. The chat already kept for this model wins when it is longer
+    /// (it continues the project's).
+    pub(super) fn restore_project_chat(&mut self, saved: &[crate::project::ProjectChatMessage]) {
+        self.sync_ai_chat();
+        let incoming: Vec<ai_chat::AiMessage> = saved
+            .iter()
+            .filter_map(|m| {
+                let role = match m.role.as_str() {
+                    "user" => ai_chat::MessageRole::User,
+                    "assistant" => ai_chat::MessageRole::Assistant,
+                    _ => return None,
+                };
+                Some(ai_chat::AiMessage {
+                    role,
+                    content: m.text.clone(),
+                })
+            })
             .collect();
-        let count = envelopes.len();
-        let label = format!("AI: {}", proposal.summary);
-        let mut router = self.command_router.take().unwrap_or_default();
-        let outcome = router.execute_group(self, &label, envelopes);
-        self.command_router = Some(router);
-        self.refresh_history_status();
-        self.sync_scene_graph();
-        match outcome {
-            Ok(_) => {
-                self.ai_proposal_applied = true;
-                self.ai_notice_undo_len = self
-                    .command_router
-                    .as_ref()
-                    .map(|r| r.command_history().len());
-                let steps = if count == 1 {
-                    "1 edit".to_string()
-                } else {
-                    format!("{count} edits, one undo step")
-                };
-                let verb = if auto {
-                    "Applied automatically"
-                } else {
-                    "Applied"
-                };
-                self.ai_notice = Some(format!("{verb}: {} ({steps}).", proposal.summary));
-                self.panel_status.last_error = None;
-                self.toast_success(format!("Applied AI proposal ({count} command(s))"), 3);
+        let keeps_local = self.ai_chat.messages.len() > incoming.len()
+            && self.ai_chat.messages.starts_with(&incoming);
+        if !incoming.is_empty() && !keeps_local && !self.ai_chat.is_loading {
+            self.ai_chat.messages = incoming;
+            self.ai_chat.save(&self.chat_store);
+        }
+    }
+
+    // ── The assistant's turn ──────────────────────────────────────────────────
+
+    /// Send the user's message: one turn on a worker thread, with the tools.
+    pub(super) fn handle_ai_send(&mut self, text: String) {
+        if self.ai_turn.is_some() {
+            return;
+        }
+        let (client, model) = match self.ai_request_target() {
+            Ok(target) => target,
+            Err(reason) => {
+                self.ai_chat.last_error = Some(reason);
+                return;
             }
-            Err((index, err)) => {
-                let step = proposal
-                    .commands
-                    .get(index)
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("?");
-                let message = format!(
-                    "Couldn't apply step {} ({step}): {err}. Nothing changed.",
-                    index + 1
+        };
+        self.sync_ai_chat();
+        self.ai_notice = None;
+        self.ai_notice_undo_len = None;
+        self.ai_notice_steps = 0;
+        self.ai_notice_labels.clear();
+        self.ai_chat.push(ai_chat::MessageRole::User, text);
+        self.ai_chat.is_loading = true;
+        self.ai_chat.last_error = None;
+        self.ai_chat.activity = "Thinking…".into();
+        self.ai_chat.save(&self.chat_store);
+
+        // The state of the model when the message was sent; the tools give
+        // the current state after any edit.
+        let system = ai_contract::build_system_prompt(&self.build_live_context());
+        let cfg = ai_tools::ToolConfig::from_env(&self.paths.user_data);
+        self.ai_turn = Some(ai_chat::start_turn(
+            client,
+            model,
+            system,
+            &self.ai_chat.messages,
+            cfg,
+            self.egui_ctx.clone(),
+        ));
+    }
+
+    /// Stop the running turn (edits already made stay; Undo takes them back).
+    pub(super) fn cancel_ai_turn(&mut self) {
+        if let Some(turn) = &self.ai_turn {
+            turn.cancel.cancel();
+        }
+    }
+
+    /// Every frame: run the state tools the worker queued, and integrate the
+    /// finished turn. Returns true when something changed.
+    pub(super) fn poll_ai_turn(&mut self) -> bool {
+        let Some(turn) = self.ai_turn.take() else {
+            return false;
+        };
+        let mut changed = false;
+        self.tool_caller = super::tools::ToolCaller::Assistant;
+        for _ in 0..4 {
+            let Ok(call) = turn.calls.try_recv() else {
+                break;
+            };
+            let out = ai_tools::run_state(self, &call.name, call.args).unwrap_or_else(|| {
+                ai_tools::ToolOutput::error(format!("Unknown tool: {}", call.name))
+            });
+            let _ = call.reply.send(out);
+            changed = true;
+        }
+        let (activity, outcome) = {
+            let mut shared = turn.shared.lock().unwrap_or_else(|p| p.into_inner());
+            (shared.activity.clone(), shared.outcome.take())
+        };
+        if activity != self.ai_chat.activity {
+            self.ai_chat.activity = activity;
+            changed = true;
+        }
+        let Some(outcome) = outcome else {
+            self.ai_turn = Some(turn);
+            return changed;
+        };
+
+        // The turn is over: its answer belongs to the chat it started in.
+        self.ai_chat.is_loading = false;
+        self.ai_chat.activity.clear();
+        let origin_label = self.ai_chat.label.clone();
+        let mut answer = None;
+        match outcome {
+            Ok(result) => {
+                let text = if result.text.trim().is_empty() {
+                    if result.tool_calls > 0 {
+                        "Done.".to_string()
+                    } else {
+                        "(The assistant sent no reply.)".to_string()
+                    }
+                } else {
+                    result.text.trim().to_string()
+                };
+                self.ai_chat
+                    .push(ai_chat::MessageRole::Assistant, text.clone());
+                self.ai_chat.last_error = None;
+                answer = Some(text);
+            }
+            Err(failure) => self.ai_chat.last_error = Some(failure.message),
+        }
+        self.ai_chat.save(&self.chat_store);
+        // The assistant may have loaded another model: show that model's
+        // chat now, with the answer, so the user is not left looking at the
+        // wrong conversation.
+        if self.sync_ai_chat() {
+            if let Some(text) = answer {
+                self.ai_chat.push(
+                    ai_chat::MessageRole::Assistant,
+                    format!("(Continued from the chat of {origin_label}.)\n\n{text}"),
                 );
-                self.ai_notice = None;
-                self.panel_status.last_error = Some(message.clone());
-                self.toast_error(message, 5);
+                self.ai_chat.save(&self.chat_store);
             }
         }
+        self.refresh_history_status();
+        true
     }
 }
 
-fn encode_png(width: u32, height: u32, pixels: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+/// Overlay views are numbered after the plain views.
+fn views_len_hint(label: &str) -> usize {
+    AI_VIEWS.len()
+        + 1
+        + AI_OVERLAY_VIEWS
+            .iter()
+            .position(|(l, _, _)| *l == label)
+            .unwrap_or(0)
+}
+
+impl App {
+    /// Labels of the pictures [`App::ai_views`] produces, in order (without
+    /// rendering).
+    pub(super) fn ai_view_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = AI_VIEWS.iter().map(|(l, _, _)| l.to_string()).collect();
+        if !self.mesh_parts.is_empty() && !self.mesh_parts.iter().any(|p| p.skinned) {
+            if !self.mesh_uvs.is_empty() && self.mesh_texture.is_some() {
+                labels.extend(AI_OVERLAY_VIEWS.iter().map(|(l, _, _)| (*l).to_string()));
+            }
+            if self.editable_mesh.rig.is_segmented() {
+                labels.push("current parts overlay".into());
+            }
+        }
+        labels
+    }
+}
+
+pub(super) fn encode_png(width: u32, height: u32, pixels: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     let image = image::RgbaImage::from_raw(width, height, pixels)
         .ok_or_else(|| anyhow::anyhow!("bad screenshot size"))?;
     let mut out = std::io::Cursor::new(Vec::new());

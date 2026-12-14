@@ -153,19 +153,45 @@ static COMMAND_SPECS: &[(&str, &[CommandSpec])] = &[
                      \"additionalProperties\":false,\"properties\":{\"name\":{\"type\":\"string\"},\
                      \"durationSeconds\":{\"type\":\"number\",\"exclusiveMinimum\":0},\
                      \"looping\":{\"type\":\"boolean\"},\"tracks\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"oneOf\":[\
-                     {\"required\":[\"kind\",\"axis\",\"revolutionsPerSecond\"],\"properties\":{\"kind\":{\"const\":\"spin\"},\"part\":{\"type\":[\"string\",\"null\"]},\"axis\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"revolutionsPerSecond\":{\"type\":\"number\"}}},\
+                     {\"required\":[\"kind\",\"axis\",\"revolutionsPerSecond\"],\"properties\":{\"kind\":{\"const\":\"spin\"},\"part\":{\"type\":[\"string\",\"null\"]},\"axis\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"revolutionsPerSecond\":{\"type\":\"number\"},\"pivot\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}},\
                      {\"required\":[\"kind\",\"keys\"],\"properties\":{\"kind\":{\"const\":\"translate\"},\"part\":{\"type\":[\"string\",\"null\"]},\"keys\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"required\":[\"time\",\"offset\"],\"properties\":{\"time\":{\"type\":\"number\",\"minimum\":0},\"offset\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}}}}},\
-                     {\"required\":[\"kind\",\"keys\"],\"properties\":{\"kind\":{\"const\":\"rotate\"},\"part\":{\"type\":[\"string\",\"null\"]},\"keys\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"required\":[\"time\",\"eulerDegrees\"],\"properties\":{\"time\":{\"type\":\"number\",\"minimum\":0},\"eulerDegrees\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}}}}}]}}}}\n\
+                     {\"required\":[\"kind\",\"keys\"],\"properties\":{\"kind\":{\"const\":\"rotate\"},\"part\":{\"type\":[\"string\",\"null\"]},\"keys\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"required\":[\"time\",\"eulerDegrees\"],\"properties\":{\"time\":{\"type\":\"number\",\"minimum\":0},\"eulerDegrees\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}}},\"pivot\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}}]}}}}\n\
                      \x20     No other keys anywhere. part: a part name, or null = the WHOLE model. The clip id \
                      becomes \"part_clip_<snake_case name>\" (names must be unique). Spins and rotations \
-                     pivot on the part's current bounding-box centre (whole model: the model's centre); \
-                     axis is in model space; offsets are model units; key times strictly increase; \
+                     turn about the part's PIVOT from the part table (a segmented part's hinge; else its \
+                     bounding-box centre; whole model: the model's centre) unless the track gives its \
+                     own \"pivot\" [x, y, z]; a part RIDES ON ITS PARENT (a lower beak moves with the \
+                     head). eulerDegrees [x, y, z] compose Ry·Rx·Rz; axis is in model space; offsets are model units; key times strictly increase; \
                      values interpolate linearly and hold before the first / after the last key.",
                 ),
             },
             CommandSpec {
+                name: "part.segment",
+                description: "Split a part into new named, animatable parts (beak, head, wing…) by \
+                              selecting its vertices; seams blend smoothly. Undoable; saved; exported \
+                              as a skinned GLB. Needed before animating a piece of a one-mesh model.",
+                payload_example: r#"{"part": "<part>", "blendWidth": 0.01, "into": [{"name": "head", "pivot": [0, 1.0, 0], "select": {"include": [{"sphere": {"center": [0.2, 1.3, 0], "radius": 0.35}}]}}, {"name": "lower_beak", "parent": "head", "pivot": [0.45, 1.2, 0], "select": {"include": [{"region": "BEAK"}], "exclude": [{"halfSpace": {"point": [0, 1.22, 0], "normal": [0, 1, 0]}}]}}]}"#,
+                constraints: Some(
+                    "exact JSON schema and how to choose selectors, pivots and parents: see \
+                     PART SEGMENTATION below.",
+                ),
+            },
+            CommandSpec {
+                name: "part.set_pivot",
+                description: "Move the point a part rotates about (its hinge / joint). Undoable.",
+                payload_example: r#"{"part": "lower_beak", "pivot": [0.45, 1.2, 0.0]}"#,
+                constraints: Some("JSON schema: {\"type\":\"object\",\"required\":[\"part\",\"pivot\"],\"additionalProperties\":false,\"properties\":{\"part\":{\"type\":\"string\"},\"pivot\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}}}"),
+            },
+            CommandSpec {
+                name: "part.merge",
+                description: "Fold a segmented part (and the parts riding on it) back into the part it \
+                              was cut from, e.g. to segment it again differently. Undoable.",
+                payload_example: r#"{"part": "lower_beak"}"#,
+                constraints: Some("JSON schema: {\"type\":\"object\",\"required\":[\"part\"],\"additionalProperties\":false,\"properties\":{\"part\":{\"type\":\"string\"}}}. Delete clips that animate it first."),
+            },
+            CommandSpec {
                 name: "animation.delete_part_clip",
-                description: "Delete a part clip by id (e.g. to replace it: delete then create, in one proposal).",
+                description: "Delete a part clip by id (e.g. to replace it: delete then create, in one run_commands call).",
                 payload_example: r#"{"clipId": "part_clip_flying"}"#,
                 constraints: Some("JSON schema: {\"type\":\"object\",\"required\":[\"clipId\"],\"additionalProperties\":false,\"properties\":{\"clipId\":{\"type\":\"string\"}}}"),
             },
@@ -189,6 +215,61 @@ static COMMAND_SPECS: &[(&str, &[CommandSpec])] = &[
         ],
     ),
 ];
+
+// ── Command catalogue for the tools ────────────────────────────────────────────
+
+/// One command as the `list_commands` tool reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandDoc {
+    pub category: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Example payload (camelCase JSON object as text).
+    pub payload_example: &'static str,
+    /// Extra constraints in prose (the exact schema is in `payload_schema`).
+    pub notes: Option<String>,
+    /// The exact JSON schema of the payload, where the command has one.
+    pub payload_schema: Option<serde_json::Value>,
+    /// Longer guidance (how to choose selectors and pivots for part.segment).
+    pub guide: Option<&'static str>,
+}
+
+/// The first JSON value inside `text` after `marker`.
+fn json_after(text: &str, marker: &str) -> Option<serde_json::Value> {
+    let rest = &text[text.find(marker)? + marker.len()..];
+    serde_json::Deserializer::from_str(rest.trim_start())
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()
+}
+
+/// Every command in the contract, with the exact payload schemas the
+/// prompt shows (`part.segment` from `segment_analysis`, the others from
+/// their `JSON schema:` notes).
+pub fn command_docs() -> Vec<CommandDoc> {
+    let mut out = Vec::new();
+    for (category, specs) in COMMAND_SPECS {
+        for spec in *specs {
+            let payload_schema = match spec.name {
+                "part.segment" => {
+                    serde_json::from_str(crate::segment_analysis::SEGMENT_SCHEMA).ok()
+                }
+                _ => spec.constraints.and_then(|c| json_after(c, "JSON schema:")),
+            };
+            out.push(CommandDoc {
+                category,
+                name: spec.name,
+                description: spec.description,
+                payload_example: spec.payload_example,
+                notes: spec.constraints.map(str::to_string),
+                payload_schema,
+                guide: (spec.name == "part.segment")
+                    .then_some(crate::segment_analysis::SEGMENT_GUIDE),
+            });
+        }
+    }
+    out
+}
 
 // ── Mode-aware command priority ────────────────────────────────────────────────
 
@@ -561,17 +642,25 @@ pub struct LiveContext {
     pub model_bounds: Option<([f32; 3], [f32; 3])>,
     /// Existing part clips.
     pub part_clips: Vec<PartClipInfo>,
-    /// Labels of the pictures attached to the user's message, in order.
-    pub view_labels: Vec<String>,
+    /// Segmentation analysis of the model (candidate regions, components,
+    /// extremities) as prompt text; empty when there is nothing to split.
+    pub segmentation: String,
 }
 
-/// A rigid part as the assistant sees it (model space, as it sits now).
-#[derive(Debug, Clone, PartialEq)]
+/// An animatable part as the assistant sees it (model space, as it sits
+/// now).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelPartInfo {
     pub name: String,
     pub center: [f32; 3],
     pub size: [f32; 3],
     pub vertex_count: usize,
+    /// The part it rides on.
+    pub parent: Option<String>,
+    /// Where it rotates.
+    pub pivot: [f32; 3],
+    /// Carved out with part.segment.
+    pub segment: bool,
 }
 
 /// An existing part clip, summarised for the prompt.
@@ -597,11 +686,11 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
     // ── Role ──────────────────────────────────────────────────────────────────
     out.push_str(
         "You are an AI assistant embedded in OpenStage Avatar Studio — a desktop \
-        3D avatar editor. You help the user design, customise, and sculpt their model.\n\n\
-        You can respond in two ways:\n\
-        1. **Plain chat** — answer questions, give suggestions, explain controls.\n\
-        2. **Command proposal** — when the user asks for a concrete change, include \
-        a fenced JSON block with the exact schema below.\n",
+        3D model editor. You help the user design, customise, sculpt and animate their \
+        model, and you act through TOOLS (function calls): you can look at the model, \
+        edit it, play animations, find and download models, and export. You may answer \
+        with plain chat (questions, suggestions, explanations) when no change is wanted.\n\n\
+        Each conversation belongs to ONE model (named under Loaded model below).\n",
     );
 
     // ── App guide (so guidance is accurate, not hallucinated) ──────────────────
@@ -622,39 +711,39 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
         • Export — render a PNG or GIF.\n\
         When the user asks \"how do I X\", name the mode AND the concrete control.\n\
         Mesh sculpting works two ways: the user drags vertices with the mouse, OR you\n\
-        propose a mesh.sculpt_region command targeting a detected part (\"make the\n\
+        run a mesh.sculpt_region command targeting a detected part (\"make the\n\
         beak longer\" → scale the BEAK region). Prefer the command when the user asks\n\
         for a concrete shape change.\n",
     );
 
-    // ── Proposal format ───────────────────────────────────────────────────────
+    // ── Tools ─────────────────────────────────────────────────────────────────
     out.push_str(
         "\n\
-        ════ COMMAND PROPOSAL FORMAT ═══════════════════════════════════════════\n\n\
-        Wrap one proposal per reply in a fenced ```json block:\n\n\
-        ```json\n\
-        {\n  \
-          \"type\": \"command_proposal\",\n  \
-          \"summary\": \"One-sentence plain-language description.\",\n  \
-          \"commands\": [\n    \
-            { \"name\": \"<command.name>\", \"payload\": { ...camelCase params } }\n  \
-          ],\n  \
-          \"confidence\": 0.9,\n  \
-          \"requiresUserApproval\": true\n\
-        }\n\
-        ```\n\n\
-        Rules:\n\
-        - `name` must be an exact string from the list below — no invented names.\n\
-        - `payload` keys must be camelCase and match the schema exactly.\n\
-        - Undoable edits of the model and its animation (part.place, part clips, sculpting,\n\
-          colours, expressions, transforms) are APPLIED AS SOON AS YOU REPLY, as one undo\n\
-          step the user can undo. So propose only what you mean, and say in one or two\n\
-          sentences what it changes. Other commands wait for the user's Apply click.\n\
-        - If unsure of an id (assetId, poseId, clipId), ask the user instead.\n",
+        ════ TOOLS ═════════════════════════════════════════════════════════════\n\n\
+        Look first, then change, then check:\n\
+        - get_scene_info, list_parts: what is loaded, its parts, pivots, parents, clips.\n\
+        - render_views: pictures of the model NOW (front, side, top, three-quarter, and\n\
+          colour-coded region / part overlays). You get no pictures unless you call it;\n\
+          call it before judging a shape or placement, and again after changing it.\n\
+        - list_commands: the edit commands with exact payload schemas (also listed below).\n\
+        - run_commands {commands: [{name, payload}], dry_run}: apply commands. The \"payload\" \
+          is the camelCase object shown for each command below. Run with dry_run=true when \
+          unsure; a batch is applied all or nothing as ONE undo step the user can undo, so \
+          put everything that belongs together in one call. Only the commands listed below \
+          are allowed.\n\
+        - play_clip / stop_clip to preview an animation; undo to take back your last steps.\n\
+        - search_models, download_model, import_model, load_model, list_library: find, \
+          download (license and author are reported — tell the user) and open other models. \
+          Loading a model switches this chat to that model's conversation.\n\
+        - export_glb, save_project: write the result to the exports / projects folder.\n\
+        Edits you run are applied immediately and shown to the user with an Undo button, so \
+        run only what you mean. After editing, say in one or two sentences what changed. If \
+        a tool fails, read the message, fix the arguments and retry, or explain.\n\
+        - If unsure of an id (assetId, poseId, clipId), look it up with a tool or ask.\n",
     );
 
     // ── Command specs (priority categories first) ─────────────────────────────
-    out.push_str("\n════ AVAILABLE COMMANDS ═══════════════════════════════════════════════\n");
+    out.push_str("\n════ AVAILABLE COMMANDS (for run_commands) ═══════════════════════════════\n");
 
     let priority = priority_categories(&ctx.current_mode);
     let mut printed: Vec<&str> = Vec::new();
@@ -797,7 +886,7 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
                     ));
                 }
                 out.push_str(
-                    "\nYou CAN reshape these parts directly: propose mesh.sculpt_region with\n\
+                    "\nYou CAN reshape these parts directly: run mesh.sculpt_region with\n\
                     the part role above (e.g. {\"part\": \"BEAK\", \"scale\": [1, 1, 1.5]} to\n\
                     lengthen the beak along Z). Use the part centres for translation deltas.\n\
                     \nThis model has NO embedded skeleton, so animation commands cannot run\n\
@@ -833,7 +922,7 @@ pub fn build_system_prompt(ctx: &LiveContext) -> String {
         } else {
             out.push_str(
                 "\n════ SKELETON ══════════════════════════════════════════════════════════\n\n\
-                No skeleton loaded. Load a rigged GLB to enable animation proposals.\n\
+                No skeleton loaded. Load a rigged GLB to enable skeleton animation.\n\
                 If the GLB has no rig, describe what you see and the AI will explain\n\
                 what skeleton structure would be needed to animate it.\n",
             );
@@ -910,7 +999,7 @@ fn push_model_parts(out: &mut String, ctx: &LiveContext) {
     out.push_str(
         "\n════ MODEL PARTS (rigid parts you can place and animate) ══════════════════\n\n\
         Axes: model space, +Y is UP. Units are the model's own. The app does NOT know which\n\
-        way the model faces: judge its front (nose, cockpit, headlights…) from the pictures.\n\
+        way the model faces: judge its front (nose, cockpit, headlights…) from render_views pictures.\n\
         Each part is one rigid mesh; centre and size are its CURRENT axis-aligned bounding box\n\
         (it may have been knocked out of place — that is what the user may ask you to fix).\n\n",
     );
@@ -922,14 +1011,19 @@ fn push_model_parts(out: &mut String, ctx: &LiveContext) {
             v([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]])
         ));
     }
-    out.push_str("  part                   centre                        size                          verts\n");
+    out.push_str(
+        "  part                   centre                        size                          verts  pivot                         parent\n",
+    );
     for part in &ctx.model_parts {
         out.push_str(&format!(
-            "  {:<22} {:<29} {:<29} {}\n",
+            "  {:<22} {:<29} {:<29} {:<6} {:<29} {}{}\n",
             part.name,
             v(part.center),
             v(part.size),
-            part.vertex_count
+            part.vertex_count,
+            v(part.pivot),
+            part.parent.as_deref().unwrap_or("-"),
+            if part.segment { "  (segment)" } else { "" }
         ));
     }
     if ctx.part_clips.is_empty() {
@@ -947,21 +1041,26 @@ fn push_model_parts(out: &mut String, ctx: &LiveContext) {
             ));
         }
     }
-    if !ctx.view_labels.is_empty() {
+    if !ctx.segmentation.is_empty() {
         out.push_str(
-            "\nPICTURES attached to the user's latest message (the model as it is NOW, at rest,\n\
-            each framing the whole model), in this order:\n",
+            "\n════ PART SEGMENTATION ════════════════════════════════════════════════════\n\n",
         );
-        for label in &ctx.view_labels {
-            out.push_str(&format!("  • {label}\n"));
-        }
+        out.push_str(&ctx.segmentation);
+        out.push_str("\npart.segment JSON schema (exact; no other keys):\n  ");
+        out.push_str(crate::segment_analysis::SEGMENT_SCHEMA);
+        out.push_str("\npart.set_pivot JSON schema:\n  ");
+        out.push_str(crate::segment_analysis::SET_PIVOT_SCHEMA);
+        out.push_str("\npart.merge JSON schema:\n  ");
+        out.push_str(crate::segment_analysis::MERGE_SCHEMA);
+        out.push('\n');
+        out.push_str(crate::segment_analysis::SEGMENT_GUIDE);
     }
     out.push_str(
         "\n── FIXING A MISPLACED PART ─────────────────────────────────────────────\n\
-        Look at the pictures and the part table together. A part that sits somewhere it\n\
+        Look at render_views pictures and the part table together. A part that sits somewhere it\n\
         can't belong (a rotor lying under or inside the body, a wheel floating above the\n\
         roof, a part turned on its side) is out of place. Work out from the model's shape\n\
-        where and how it should sit, then propose part.place for it: rotationDegrees turns it\n\
+        where and how it should sit, then run part.place for it: rotationDegrees turns it\n\
         about its own centre RELATIVE TO HOW IT SITS NOW; center is where its bounding-box\n\
         centre must end up. You are not given the file's original positions — reason from\n\
         the geometry (e.g. a main-rotor hub sits on top of the cabin, centred over the mast;\n\
@@ -970,7 +1069,7 @@ fn push_model_parts(out: &mut String, ctx: &LiveContext) {
         rotor's thickness.\n\
         Bounding boxes of two-blade rotors mislead: the box is long along the blades and thin\n\
         in BOTH other directions, so its size alone doesn't show which plane the blades sweep\n\
-        or which way it faces. Decide orientation from the pictures and the hub: a main\n\
+        or which way it faces. Decide orientation from the render_views pictures and the hub: a main\n\
         rotor's hub/mast points down at the cabin and its blades' flat faces point up. If the\n\
         blades' long axis is vertical, turn it horizontal by rotating about the horizontal\n\
         axis perpendicular to it; if the long axis is horizontal but the blades stand on edge\n\
@@ -984,11 +1083,11 @@ fn push_model_parts(out: &mut String, ctx: &LiveContext) {
         per frame; much faster and a two-blade rotor strobes or seems to turn backwards).\n\
         Make revolutionsPerSecond × durationSeconds a whole number so the loop is seamless.\n\
         \"Going forward\": a translate track on the WHOLE model (part: null) along the front\n\
-        direction you judged from the pictures; keep the total distance modest (at most about\n\
+        direction you judged from the render_views pictures; keep the total distance modest (at most about\n\
         half the model's length — the view has room for that) so it stays in view; keep the\n\
         rotors spinning in that clip\n\
         too. Use separate clips for separate requests (e.g. \"Flying\" and \"Fly forward\").\n\
-        To change a clip, delete it and create it again in the same proposal.\n",
+        To change a clip, delete it and create it again in the same run_commands call.\n",
     );
 }
 
@@ -1120,12 +1219,14 @@ mod tests {
                     center: [0.0, 1.6, -3.2],
                     size: [2.5, 3.3, 10.8],
                     vertex_count: 918,
+                    ..Default::default()
                 },
                 ModelPartInfo {
                     name: "blades_0".into(),
                     center: [0.0, 0.35, -0.69],
                     size: [11.5, 0.35, 0.7],
                     vertex_count: 336,
+                    ..Default::default()
                 },
             ],
             model_bounds: Some(([-5.7, 0.0, -8.6], [5.7, 3.3, 2.2])),
@@ -1136,13 +1237,12 @@ mod tests {
                 looping: true,
                 tracks_json: "[]".into(),
             }],
-            view_labels: vec!["view 1 — front".into(), "view 2 — side".into()],
             ..LiveContext::default()
         }
     }
 
     #[test]
-    fn helicopter_prompt_gives_parts_axes_schemas_and_pictures() {
+    fn helicopter_prompt_gives_parts_axes_and_schemas() {
         let prompt = build_system_prompt(&helicopter_context());
         for needle in [
             "part.place",
@@ -1155,7 +1255,7 @@ mod tests {
             "blades_0",
             "(0.000, 0.350, -0.690)",
             "part_clip_flying",
-            "view 2 — side",
+            "render_views",
             "perpendicular to the plane its blades",
             "two-blade rotors mislead",
             "revolutions per second",
@@ -1201,7 +1301,7 @@ mod tests {
     fn rigless_parts_prompt_offers_part_sculpting() {
         let prompt = build_system_prompt(&rigless_duck_context());
         assert!(
-            prompt.contains("propose mesh.sculpt_region with"),
+            prompt.contains("run mesh.sculpt_region with"),
             "rigless parts section must tell the AI it can sculpt detected parts"
         );
     }
@@ -1273,20 +1373,50 @@ mod tests {
     }
 
     #[test]
-    fn prompt_has_proposal_schema_block() {
+    fn command_docs_carry_exact_schemas() {
+        let docs = command_docs();
+        let doc = |n: &str| {
+            docs.iter()
+                .find(|d| d.name == n)
+                .unwrap_or_else(|| panic!("{n}"))
+        };
+        for name in [
+            "part.segment",
+            "part.place",
+            "part.set_pivot",
+            "part.merge",
+            "animation.create_part_clip",
+            "animation.delete_part_clip",
+        ] {
+            let schema = doc(name)
+                .payload_schema
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has no schema"));
+            assert_eq!(schema["type"], "object", "{name}");
+            assert!(jsonschema_like_has_properties(schema), "{name}");
+        }
+        assert!(doc("part.segment").guide.is_some());
+        assert!(!docs.iter().any(|d| d.name == "part.reset"));
+        // The example payload of a command that has a schema parses as JSON.
+        for d in &docs {
+            serde_json::from_str::<serde_json::Value>(d.payload_example)
+                .unwrap_or_else(|e| panic!("{}: {e}", d.name));
+        }
+    }
+
+    fn jsonschema_like_has_properties(schema: &serde_json::Value) -> bool {
+        schema.get("properties").is_some()
+    }
+
+    #[test]
+    fn prompt_describes_the_tools_not_a_json_proposal() {
         let prompt = build_system_prompt(&sample_context());
-        assert!(
-            prompt.contains("command_proposal"),
-            "proposal type string must appear"
-        );
-        assert!(
-            prompt.contains("requiresUserApproval"),
-            "requiresUserApproval field must appear"
-        );
-        assert!(
-            prompt.contains("```json"),
-            "fenced JSON example must appear"
-        );
+        for needle in ["run_commands", "render_views", "dry_run", "ONE undo step"] {
+            assert!(prompt.contains(needle), "{needle} must appear");
+        }
+        assert!(!prompt.contains("command_proposal"));
+        assert!(!prompt.contains("requiresUserApproval"));
+        assert!(!prompt.contains("part.reset"));
     }
 
     #[test]

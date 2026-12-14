@@ -11,7 +11,7 @@
 //!   (see [`part_clip_id`]), so a later step of the same proposal can refer
 //!   to a clip an earlier step creates.
 
-use animation::{PartClip, PartTrack};
+use animation::{PartClip, PartTrack, SegmentRequest, Shape};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +85,133 @@ impl PartPlacePayload {
     pub fn scale_factor(&self) -> f32 {
         self.scale.unwrap_or(1.0)
     }
+}
+
+/// `part.segment`: split a part into new named parts (see
+/// [`animation::segment`]). The payload is the segmentation request itself.
+pub type PartSegmentPayload = SegmentRequest;
+
+/// Checks that need only the payload (no model): names, finite numbers,
+/// shape sanity. The runtime adds the model checks (part exists, selections
+/// match vertices, regions exist).
+pub fn segment_basic_validation(payload: &PartSegmentPayload) -> ValidationResult {
+    if payload.part.trim().is_empty() {
+        return ValidationResult::error("EMPTY_PART", "`part` must name the part to split");
+    }
+    if payload.into.is_empty() {
+        return ValidationResult::error("NO_NEW_PARTS", "`into` must list at least one new part");
+    }
+    if let Some(w) = payload.blend_width {
+        if !(w.is_finite() && w >= 0.0) {
+            return ValidationResult::error(
+                "BAD_BLEND_WIDTH",
+                "blendWidth must be finite and >= 0",
+            );
+        }
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for spec in &payload.into {
+        if !animation::segment::valid_part_name(&spec.name) {
+            return ValidationResult::error(
+                "BAD_NAME",
+                format!(
+                    "part name '{}' must be 1-64 letters, digits, '_' or '-'",
+                    spec.name
+                ),
+            );
+        }
+        if seen.contains(&spec.name.as_str()) || spec.name == payload.part {
+            return ValidationResult::error(
+                "DUPLICATE_NAME",
+                format!("part name '{}' is used twice", spec.name),
+            );
+        }
+        seen.push(&spec.name);
+        if spec.pivot.is_some_and(|p| !p.iter().all(|v| v.is_finite())) {
+            return ValidationResult::error("NON_FINITE", "pivot must be finite numbers");
+        }
+        if spec
+            .blend_width
+            .is_some_and(|w| !(w.is_finite() && w >= 0.0))
+        {
+            return ValidationResult::error(
+                "BAD_BLEND_WIDTH",
+                "blendWidth must be finite and >= 0",
+            );
+        }
+        for shape in spec
+            .select
+            .include
+            .iter()
+            .chain(&spec.select.require)
+            .chain(&spec.select.exclude)
+        {
+            let ok = match shape {
+                Shape::Region(name) => !name.trim().is_empty(),
+                Shape::Box { min, max } => {
+                    min.iter().chain(max).all(|v| v.is_finite()) && (0..3).all(|a| min[a] <= max[a])
+                }
+                Shape::Sphere { center, radius } => {
+                    center.iter().all(|v| v.is_finite()) && radius.is_finite() && *radius > 0.0
+                }
+                Shape::HalfSpace { point, normal } => {
+                    point.iter().chain(normal).all(|v| v.is_finite())
+                        && normal.iter().any(|v| *v != 0.0)
+                }
+                Shape::Component(animation::ComponentRef::Near(p)) => {
+                    p.iter().all(|v| v.is_finite())
+                }
+                Shape::Component(animation::ComponentRef::Index(_)) => true,
+                Shape::Nearest { point, others } => {
+                    !others.is_empty()
+                        && point
+                            .iter()
+                            .chain(others.iter().flatten())
+                            .all(|v| v.is_finite())
+                }
+            };
+            if !ok {
+                return ValidationResult::error(
+                    "BAD_SHAPE",
+                    format!(
+                        "a selector of '{}' is invalid (finite numbers, radius > 0, \
+                         non-zero normal, box min <= max, nearest needs `others`)",
+                        spec.name
+                    ),
+                );
+            }
+        }
+    }
+    ValidationResult::valid()
+}
+
+/// `part.set_pivot`: move the point a part rotates about (its hinge).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PartSetPivotPayload {
+    pub part: String,
+    /// Model-space point.
+    pub pivot: [f32; 3],
+}
+
+impl PartSetPivotPayload {
+    pub fn basic_validation(&self) -> ValidationResult {
+        if self.part.trim().is_empty() {
+            return ValidationResult::error("EMPTY_PART", "`part` must name a part");
+        }
+        if !self.pivot.iter().all(|v| v.is_finite()) {
+            return ValidationResult::error("NON_FINITE", "pivot must be finite numbers");
+        }
+        ValidationResult::valid()
+    }
+}
+
+/// `part.merge`: fold a segmented part (and the parts riding on it) back
+/// into the part it was carved from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PartMergePayload {
+    pub part: String,
 }
 
 /// Put one part (or every part) back where the file has it.
@@ -378,6 +505,7 @@ mod tests {
             part: Some("tail".into()),
             axis: [1.0, 0.0, 0.0],
             revolutions_per_second: 1.0,
+            pivot: None,
         }];
         let unknown = bad.validation(&parts, &[]);
         assert!(unknown

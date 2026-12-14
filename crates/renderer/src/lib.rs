@@ -16,11 +16,13 @@ pub mod diff;
 pub mod light;
 pub mod material;
 pub mod mesh;
+pub mod overlay;
 pub mod scene;
 pub mod shader;
 
 // Future-plug-in modules — kept as stubs so module paths are stable.
 pub mod gltf_loader;
+mod gltf_rig;
 pub mod screenshot;
 pub mod texture;
 pub mod timer;

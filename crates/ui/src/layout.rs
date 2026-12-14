@@ -105,13 +105,6 @@ pub struct AssetSearchDisplayRow {
     pub top_reason: String,
 }
 
-/// One command row inside an AI proposal preview.
-#[derive(Debug, Clone)]
-pub struct AiProposalCommandRow {
-    pub command_name: String,
-    pub comment: String,
-}
-
 /// One rigid part of the loaded model, for the Parts panel (model space).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartRow {
@@ -126,6 +119,17 @@ pub struct PartRow {
     pub moved: bool,
     /// False for skinned parts.
     pub movable: bool,
+    /// The part it rides on (tree parent).
+    pub parent: Option<String>,
+    /// Nesting depth in the part tree (rows come parent-first).
+    pub depth: usize,
+    /// Model-space point it rotates about.
+    pub pivot: [f32; 3],
+    /// Carved out with `part.segment` (pivot editable, can be merged back;
+    /// can't be placed as a whole mesh).
+    pub segment: bool,
+    /// Vertices it dominates.
+    pub vertex_count: usize,
 }
 
 /// One part animation clip.
@@ -341,17 +345,20 @@ pub enum SidePanelAction {
     },
     /// Put a part (None = every part) back where the file has it.
     ResetPart(Option<String>),
+    /// Parts panel: move a part's rotation pivot (`part.set_pivot`).
+    SetPartPivot {
+        part: String,
+        pivot: [f32; 3],
+    },
+    /// Parts panel: fold a segmented part back (`part.merge`).
+    MergePart(String),
     PlayPartClip(String),
     StopPartClip,
     DeletePartClip(String),
-    /// Stage 32: rerun dry-run for the current AI proposal.
-    AiDryRunProposal,
-    /// Stage 32: apply the current AI proposal through the command stack.
-    AiApplyProposal,
-    /// Stage 32: save the current AI proposal as a script file.
-    AiSaveProposalAsScript,
-    /// Stage 32: discard the current AI proposal.
-    AiRejectProposal,
+    /// Stop the assistant's running turn.
+    AiCancel,
+    /// Undo everything the assistant (or an outside AI client) just applied.
+    AiUndoApplied,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -443,28 +450,6 @@ pub struct SidePanelStatus {
     pub ai_last_error: Option<String>,
     /// Stage 31: current model override (empty = provider default).
     pub ai_model: String,
-    /// Stage 32: current parsed response kind ("chat" / "command_proposal" / "parse_error").
-    pub ai_response_kind: String,
-    /// Stage 32: short proposal summary.
-    pub ai_proposal_summary: String,
-    /// Stage 32: true when a parsed command proposal is ready.
-    pub ai_has_proposal: bool,
-    /// Stage 32: dry-run validity of the current proposal.
-    pub ai_proposal_valid: bool,
-    /// Stage 32: whether the proposal still expects an explicit approval click.
-    pub ai_proposal_requires_approval: bool,
-    /// Stage 32: optional confidence score from the model.
-    pub ai_proposal_confidence: Option<f32>,
-    /// Stage 32: commands in the current proposal.
-    pub ai_proposal_commands: Vec<AiProposalCommandRow>,
-    /// Stage 32: flattened predicted changes from the proposal dry-run.
-    pub ai_proposal_changes: Vec<String>,
-    /// Stage 32: warnings from parsing or dry-run validation.
-    pub ai_proposal_warnings: Vec<String>,
-    /// Stage 32: errors from parsing or dry-run validation.
-    pub ai_proposal_errors: Vec<String>,
-    /// Stage 32: parse failure details for malformed proposal JSON.
-    pub ai_proposal_parse_error: Option<String>,
     /// Stage 36: number of editable vertices in the loaded mesh (0 = not editable).
     pub mesh_edit_vertex_count: usize,
     /// Stage 36: currently selected vertex index, if any.
@@ -498,8 +483,12 @@ pub struct SidePanelStatus {
     pub ai_notice: Option<String>,
     /// The applied edit is the newest undo step.
     pub ai_notice_can_undo: bool,
-    /// The current proposal has been applied already.
-    pub ai_proposal_applied: bool,
+    /// Name of the model the chat belongs to (each model has its own chat).
+    pub ai_chat_label: String,
+    /// What the running assistant turn is doing ("Rendering views…").
+    pub ai_activity: String,
+    /// "My library": models downloaded or imported into the user library.
+    pub my_library: Vec<assets::AssetMeta>,
     /// Rigid parts of the loaded model.
     pub parts: Vec<PartRow>,
     pub selected_part: Option<String>,

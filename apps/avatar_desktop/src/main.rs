@@ -1,6 +1,6 @@
 mod ai_chat;
+mod ai_command;
 mod ai_contract;
-mod ai_proposal;
 mod app;
 mod clip_io;
 mod face_textures;
@@ -9,6 +9,7 @@ mod mesh_gen;
 mod mesh_parts;
 mod pose_io;
 mod project;
+mod segment_analysis;
 
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use winit::event_loop::{ControlFlow, EventLoop};
@@ -65,6 +66,12 @@ where
                     anyhow::bail!("--project requires a path argument");
                 };
                 options.project_path = Some(path);
+            }
+            "--open-glb" => {
+                let Some(path) = iter.next() else {
+                    anyhow::bail!("--open-glb requires a path argument");
+                };
+                options.open_glb_path = Some(path);
             }
             "--project-validate" => {
                 let Some(path) = iter.next() else {

@@ -1,5 +1,5 @@
-//! The AI assistant: ChatGPT account, chat history (with what the assistant
-//! applied and any command proposal) and the message composer. Drawn in the
+//! The AI assistant: ChatGPT account, the chat of the loaded model (with what
+//! the assistant applied, and Undo) and the message composer. Drawn in the
 //! right-hand panel, which is available in every mode.
 
 use egui::{Align, Frame, Layout, Margin, RichText, Stroke};
@@ -42,6 +42,16 @@ pub(crate) fn draw_assistant(
         }))
         .show_separator_line(false)
         .show_inside(ui, |ui| draw_account(ui, status, action));
+
+    egui::TopBottomPanel::top("assistant.model")
+        .frame(Frame::none().inner_margin(Margin {
+            left: 0.0,
+            right: 0.0,
+            top: 0.0,
+            bottom: space::S2,
+        }))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| draw_model_header(ui, status, action));
 
     egui::TopBottomPanel::bottom("assistant.composer")
         .frame(Frame::none().inner_margin(Margin {
@@ -212,6 +222,50 @@ fn draw_account(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option
     }
 }
 
+// ── Which model this chat is about ───────────────────────────────────────
+
+/// Every model has its own conversation; this says whose it is and lets the
+/// user clear it.
+fn draw_model_header(
+    ui: &mut egui::Ui,
+    status: &SidePanelStatus,
+    action: &mut Option<SidePanelAction>,
+) {
+    components::card(ui, TOKENS.panel, TOKENS.divider, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icons::CUBE).color(TOKENS.accent));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new("Chat for this model")
+                        .size(text::SMALL)
+                        .color(TOKENS.text_subtle),
+                );
+                let name = if status.ai_chat_label.is_empty() {
+                    "No model loaded"
+                } else {
+                    status.ai_chat_label.as_str()
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(name).strong().color(TOKENS.text)).truncate(),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_clear = !status.ai_messages.is_empty() && !status.ai_loading;
+                if ui
+                    .add_enabled_ui(can_clear, |ui| {
+                        components::icon_button(ui, icons::BROOM, "Clear this model's chat")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    *action = Some(SidePanelAction::AiClearChat);
+                }
+            });
+        });
+    });
+}
+
 // ── History ──────────────────────────────────────────────────────────────
 
 fn draw_history(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option<SidePanelAction>) {
@@ -231,7 +285,18 @@ fn draw_history(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option
             if status.ai_loading {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(14.0));
-                    components::hint(ui, "Thinking…");
+                    let what = if status.ai_activity.is_empty() {
+                        "Thinking…"
+                    } else {
+                        status.ai_activity.as_str()
+                    };
+                    components::hint(ui, what);
+                    if components::secondary_button(ui, icons::X, "Stop")
+                        .on_hover_text("Stop the assistant; edits already made stay (use Undo)")
+                        .clicked()
+                    {
+                        *action = Some(SidePanelAction::AiCancel);
+                    }
                 });
             }
 
@@ -255,7 +320,7 @@ fn draw_history(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option
                             .on_hover_text("Undo what the assistant just applied")
                             .clicked()
                             {
-                                *action = Some(SidePanelAction::Undo);
+                                *action = Some(SidePanelAction::AiUndoApplied);
                             }
                         }
                     },
@@ -264,12 +329,6 @@ fn draw_history(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option
 
             if let Some(err) = &status.ai_last_error {
                 error_card(ui, &format!("Error: {err}"));
-            }
-            if let Some(err) = &status.ai_proposal_parse_error {
-                error_card(ui, &format!("Proposal parse error: {err}"));
-            }
-            if status.ai_has_proposal {
-                draw_proposal(ui, status, action);
             }
         });
 }
@@ -379,136 +438,6 @@ fn error_card(ui: &mut egui::Ui, message: &str) {
     );
 }
 
-fn draw_proposal(
-    ui: &mut egui::Ui,
-    status: &SidePanelStatus,
-    action: &mut Option<SidePanelAction>,
-) {
-    components::card(ui, TOKENS.panel, TOKENS.border, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Proposed changes")
-                    .strong()
-                    .color(TOKENS.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if status.ai_proposal_valid {
-                    components::pill(ui, "Dry-run OK", TOKENS.success);
-                } else {
-                    components::pill(ui, "Needs fixes", TOKENS.error);
-                }
-            });
-        });
-        if !status.ai_proposal_summary.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&status.ai_proposal_summary).color(TOKENS.text_muted),
-                )
-                .wrap(),
-            );
-        }
-        if status.ai_proposal_requires_approval || status.ai_proposal_confidence.is_some() {
-            ui.horizontal_wrapped(|ui| {
-                if status.ai_proposal_requires_approval {
-                    components::pill(ui, "Approval required", TOKENS.warning);
-                }
-                if let Some(confidence) = status.ai_proposal_confidence {
-                    components::pill(
-                        ui,
-                        &format!("Confidence {:.0}%", confidence * 100.0),
-                        TOKENS.text_muted,
-                    );
-                }
-            });
-        }
-
-        let n = status.ai_proposal_commands.len();
-        egui::CollapsingHeader::new(
-            RichText::new(format!("{n} command{}", if n == 1 { "" } else { "s" }))
-                .size(text::SMALL + 1.0)
-                .color(TOKENS.text_muted),
-        )
-        .id_salt("ai-proposal-commands")
-        .default_open(n <= 4)
-        .show(ui, |ui| {
-            for row in &status.ai_proposal_commands {
-                ui.label(
-                    RichText::new(&row.command_name)
-                        .monospace()
-                        .color(TOKENS.text),
-                );
-                if !row.comment.is_empty() {
-                    components::hint(ui, &row.comment);
-                }
-            }
-        });
-
-        if !status.ai_proposal_changes.is_empty() {
-            egui::CollapsingHeader::new(
-                RichText::new("Predicted changes")
-                    .size(text::SMALL + 1.0)
-                    .color(TOKENS.text_muted),
-            )
-            .id_salt("ai-proposal-changes")
-            .show(ui, |ui| {
-                for change in status.ai_proposal_changes.iter().take(8) {
-                    components::hint(ui, change);
-                }
-            });
-        }
-        for warning in &status.ai_proposal_warnings {
-            ui.label(
-                RichText::new(format!("{}  {warning}", icons::WARNING))
-                    .size(text::SMALL + 1.0)
-                    .color(TOKENS.warning),
-            );
-        }
-        for error in &status.ai_proposal_errors {
-            ui.label(
-                RichText::new(format!("{}  {error}", icons::WARNING_CIRCLE))
-                    .size(text::SMALL + 1.0)
-                    .color(TOKENS.error),
-            );
-        }
-
-        ui.add_space(space::S1);
-        ui.columns(2, |cols| {
-            let can_apply =
-                status.ai_proposal_valid && !status.ai_loading && !status.ai_proposal_applied;
-            let label = if status.ai_proposal_applied {
-                "Applied"
-            } else {
-                "Apply"
-            };
-            if cols[0]
-                .add_enabled_ui(can_apply, |ui| {
-                    components::primary_button_wide(ui, icons::CHECK, label)
-                })
-                .inner
-                .clicked()
-            {
-                *action = Some(SidePanelAction::AiApplyProposal);
-            }
-            if components::secondary_button_wide(&mut cols[1], icons::ARROW_CLOCKWISE, "Dry-run")
-                .clicked()
-            {
-                *action = Some(SidePanelAction::AiDryRunProposal);
-            }
-        });
-        ui.columns(2, |cols| {
-            if components::secondary_button_wide(&mut cols[0], icons::FLOPPY_DISK, "Save script")
-                .on_hover_text("Save the proposal as a script file")
-                .clicked()
-            {
-                *action = Some(SidePanelAction::AiSaveProposalAsScript);
-            }
-            if components::secondary_button_wide(&mut cols[1], icons::X, "Reject").clicked() {
-                *action = Some(SidePanelAction::AiRejectProposal);
-            }
-        });
-    });
-}
-
 // ── Composer ─────────────────────────────────────────────────────────────
 
 fn draw_composer(
@@ -520,7 +449,7 @@ fn draw_composer(
     let mut input: String = ui.memory(|m| m.data.get_temp(input_id).unwrap_or_default());
 
     let hint = if status.chatgpt_plan_usage {
-        "Ask the assistant to fix or animate the model…"
+        "Ask the assistant about this model…"
     } else {
         "Sign in above to chat"
     };
@@ -543,9 +472,6 @@ fn draw_composer(
 
     ui.add_space(space::S1);
     ui.horizontal(|ui| {
-        if components::icon_button(ui, icons::BROOM, "Clear chat").clicked() {
-            *action = Some(SidePanelAction::AiClearChat);
-        }
         ui.label(
             RichText::new("Ctrl+Enter to send")
                 .size(text::SMALL)

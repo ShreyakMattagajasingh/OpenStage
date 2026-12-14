@@ -26,10 +26,10 @@ use commands::{
     AnimationCreateClipPayload, AnimationDeleteClipPayload, AnimationDeleteKeyframePayload,
     AnimationInsertKeyframePayload, AnimationSetActiveClipPayload, AvatarEquipAssetPayload,
     CommandEnvelope, CommandError, CommandPayload, CommandRouter, CommandRuntime, CommandSource,
-    DryRunBatchReport, ExpressionApplyPresetPayload, ExpressionSetBlendWeightPayload,
-    HistoryExportOptions, MaterialSetColorPayload, MaterialTarget, MeshGeneratePayload,
-    MeshMoveVertexPayload, MeshMoveVerticesPayload, MeshSculptRegionPayload, PoseApplyPayload,
-    PoseResetPayload, PredictedChange, SelectionSetPayload, ValidationResult,
+    ExpressionApplyPresetPayload, ExpressionSetBlendWeightPayload, HistoryExportOptions,
+    MaterialSetColorPayload, MaterialTarget, MeshGeneratePayload, MeshMoveVertexPayload,
+    MeshMoveVerticesPayload, MeshSculptRegionPayload, PoseApplyPayload, PoseResetPayload,
+    PredictedChange, SelectionSetPayload, ValidationResult,
 };
 use egui_notify::{Anchor, Toast, ToastLevel, Toasts};
 use engine_core::{resolve_paths, Config, FrameClock, FrameSample, FrameStats, ResolvedPaths};
@@ -49,8 +49,8 @@ use scene::{SceneGraph, SceneId, SceneObject, SceneObjectKind, SceneSelection};
 use serde_json::json;
 use tracing::{debug, error, info, warn};
 use ui::{
-    asset_categories_for, AiProposalCommandRow, EditorCategory, EditorMode, EquippedSlotRow,
-    SavedCharacterRow, SidePanelAction, SidePanelStatus,
+    asset_categories_for, EditorCategory, EditorMode, EquippedSlotRow, SavedCharacterRow,
+    SidePanelAction, SidePanelStatus,
 };
 
 use crate::ai_chat::{self, AiChat};
@@ -59,8 +59,9 @@ use crate::ai_chat::{self, AiChat};
 mod ai;
 #[path = "app_parts.rs"]
 mod parts;
+#[path = "app_tools.rs"]
+mod tools;
 use crate::ai_contract::{self, LiveContext};
-use crate::ai_proposal::{self, AiCommandProposal, AiResponseKind, ParsedAiResponse};
 use crate::clip_io::{self, SavedClip};
 use crate::face_textures;
 use crate::pose_io::{self, BoneOverrideEntry, SavedPose};
@@ -132,6 +133,9 @@ pub struct StartupOptions {
     pub script_report_path: Option<String>,
     /// Stage 30: open this project file on startup.
     pub project_path: Option<String>,
+    /// Load this GLB as the model on startup (before `--project` / the
+    /// script). Its own clips start playing.
+    pub open_glb_path: Option<String>,
     /// Stage 30: validate this project file and exit (no window shown).
     pub project_validate_path: Option<String>,
     /// After the startup script: export the model (with part clips) here.
@@ -153,6 +157,7 @@ impl Default for StartupOptions {
             script_dry_run: false,
             script_report_path: None,
             project_path: None,
+            open_glb_path: None,
             project_validate_path: None,
             export_glb_path: None,
             capture_views_dir: None,
@@ -481,22 +486,34 @@ pub struct App {
     /// Stage 30: path of the currently open project file (None = unsaved).
     current_project_path: Option<PathBuf>,
     startup_project_path: Option<String>,
+    startup_open_glb: Option<String>,
     startup_project_validate_path: Option<String>,
     /// Stage 31: inbuilt AI chat state.
     ai_chat: AiChat,
-    /// Stage 32: last parsed AI response, including any structured proposal.
-    ai_response: Option<ParsedAiResponse>,
-    /// Stage 32: dry-run analysis for the active AI proposal.
-    ai_proposal_dry_run: Option<DryRunBatchReport>,
+    /// Where the per-model conversations are kept (`user_data/chats`).
+    chat_store: ai_chat::ChatStore,
+    /// The assistant's running turn (worker thread, tool calls).
+    ai_turn: Option<ai_chat::TurnHandle>,
     /// Sign in with ChatGPT: client, sign-in task, models.
     chatgpt: ai::ChatGptState,
-    /// The current proposal was applied (hide its Apply button).
-    ai_proposal_applied: bool,
-    /// What the assistant last applied, shown under the chat with Undo.
+    /// What the assistant (or an MCP client) last applied, shown under the
+    /// chat with Undo.
     ai_notice: Option<String>,
     /// Undo-stack length right after that edit (Undo is offered only while
     /// it is still the newest step).
     ai_notice_undo_len: Option<usize>,
+    /// Undo steps the notice covers (batches of one turn share a notice).
+    ai_notice_steps: usize,
+    ai_notice_labels: Vec<String>,
+    /// Who is running tools right now.
+    tool_caller: tools::ToolCaller,
+    /// The control server MCP clients reach the app through.
+    control: Option<control::ControlServer>,
+    /// "My library": models in the user library (downloaded or imported).
+    my_library: Vec<AssetMeta>,
+    /// Fingerprint of the library folder at the last catalog scan.
+    library_stamp: u64,
+    library_checked: Instant,
     /// `--export-glb` / `--capture-views`: outputs written after the
     /// startup script.
     startup_export_glb: Option<String>,
@@ -546,6 +563,9 @@ pub struct App {
     /// Normals as loaded (parallel to `mesh_original_positions`), so
     /// `part.reset` restores shading too. Empty when not tracked.
     mesh_original_normals: Vec<[f32; 3]>,
+    /// The loaded file's own part rig (a generic skin's joints), so a saved
+    /// project only stores real changes.
+    mesh_original_rig: animation::PartRig,
     /// Rigid-part motion clips (undoable, saved in the project).
     part_clips: Vec<animation::PartClip>,
     /// The part clip playing in the viewport, if any.
@@ -575,9 +595,25 @@ pub struct App {
     egui_renderer: Option<egui_wgpu::Renderer>,
 }
 
+/// Where conversations are kept. Unit tests that build an `App` must not
+/// write into the real user-data folder.
+fn chats_dir_for(real: &Path) -> PathBuf {
+    if cfg!(test) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        return std::env::temp_dir().join(format!(
+            "openstage_test_chats_{}_{}_{}",
+            std::process::id(),
+            timestamp_millis(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+    }
+    real.to_path_buf()
+}
+
 impl App {
     pub fn new(options: StartupOptions) -> anyhow::Result<Self> {
         let paths = resolve_paths();
+        let chats_dir = paths.chats_dir();
         info!(
             mode = ?paths.mode,
             assets = %paths.assets.display(),
@@ -666,14 +702,21 @@ impl App {
             startup_script_report_path: options.script_report_path.clone(),
             current_project_path: None,
             startup_project_path: options.project_path.clone(),
+            startup_open_glb: options.open_glb_path.clone(),
             startup_project_validate_path: options.project_validate_path.clone(),
             ai_chat: AiChat::default(),
-            ai_response: None,
-            ai_proposal_dry_run: None,
+            chat_store: ai_chat::ChatStore::new(chats_dir_for(&chats_dir)),
+            ai_turn: None,
             chatgpt: ai::ChatGptState::default(),
-            ai_proposal_applied: false,
             ai_notice: None,
             ai_notice_undo_len: None,
+            ai_notice_steps: 0,
+            ai_notice_labels: Vec::new(),
+            tool_caller: tools::ToolCaller::default(),
+            control: None,
+            my_library: Vec::new(),
+            library_stamp: 0,
+            library_checked: Instant::now(),
             startup_export_glb: options.export_glb_path.clone(),
             startup_capture_views: options.capture_views_dir.clone(),
             camera: OrbitCamera::new(initial_aspect),
@@ -715,6 +758,7 @@ impl App {
             mesh_original_positions: Vec::new(),
             mesh_parts: Vec::new(),
             mesh_original_normals: Vec::new(),
+            mesh_original_rig: animation::PartRig::default(),
             part_clips: Vec::new(),
             part_playback: None,
             selected_part: None,
@@ -829,19 +873,10 @@ impl App {
         // --- Asset catalog --------------------------------------------------
         let db_path = self.paths.catalog_db();
         match Catalog::open(&db_path) {
-            Ok(mut catalog) => {
-                let assets_root = self.paths.assets_processed();
-                let scanned = assets::scan_metadata_dir(&assets_root);
-                match catalog.upsert_many(&scanned) {
-                    Ok(ingested) => info!(
-                        scanned = scanned.len(),
-                        ingested,
-                        path = %assets_root.display(),
-                        "asset catalog refreshed"
-                    ),
-                    Err(e) => warn!(error = %e, "catalog upsert failed"),
-                }
+            Ok(catalog) => {
+                // Built-in assets and the user library (downloaded models).
                 self.catalog = Some(catalog);
+                self.rescan_catalog();
             }
             Err(e) => {
                 warn!(path = %db_path.display(), error = %e, "asset catalog unavailable");
@@ -849,6 +884,7 @@ impl App {
         }
 
         self.refresh_current_assets();
+        self.refresh_my_library();
         self.refresh_gallery_rows();
         self.sync_scene_graph();
         Ok(())
@@ -866,7 +902,10 @@ impl App {
         if let Some(catalog) = self.catalog.as_ref() {
             for &c in cats {
                 match catalog.by_category(c) {
-                    Ok(mut rows) => out.append(&mut rows),
+                    // Library models have their own group ("My library").
+                    Ok(rows) => {
+                        out.extend(rows.into_iter().filter(|m| !assets::is_library_model(m)))
+                    }
                     Err(e) => warn!(category = ?c, error = %e, "catalog query failed"),
                 }
             }
@@ -1185,6 +1224,7 @@ impl App {
         self.editable_mesh.set_geometry(positions, indices);
         self.editable_mesh.set_normals(normals);
         self.mesh_original_normals = self.editable_mesh.normals.clone();
+        self.mesh_original_rig = animation::PartRig::default();
         // Clips and placements name the old model's parts.
         self.part_clips.clear();
         self.part_playback = None;
@@ -1205,8 +1245,12 @@ impl App {
     /// Apply a snapshotted editable mesh (undo/redo) and push the positions to
     /// the GPU so the deform is visible.
     fn restore_editable_mesh(&mut self, mesh: crate::mesh_edit::EditableMesh) {
+        let skin_changed = mesh.rig != self.editable_mesh.rig;
         self.editable_mesh = mesh;
         self.upload_editable_mesh_positions();
+        if skin_changed {
+            self.upload_editable_mesh_skin();
+        }
     }
 
     /// Re-upload the editable mesh's positions to the GPU vertex buffer so the
@@ -2028,6 +2072,20 @@ impl App {
     /// AI mesh generation — deterministic smoke test of the tessellate+assemble
     /// path (no AI call): parse a fixed bird-shaped primitive list and report
     /// the resulting geometry counts.
+    /// The tools the assistant and MCP clients get, and the conversation of
+    /// the model on screen (for agent capture).
+    pub fn ai_tools_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(&json!({
+            "tools": ai_tools::all_tools().iter().map(|t| t.name).collect::<Vec<_>>(),
+            "chat": {
+                "key": self.current_chat_key(),
+                "label": self.current_chat_label(),
+                "messages": self.ai_chat.messages.len(),
+            },
+            "library": self.my_library.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        }))
+    }
+
     pub fn mesh_gen_json(&self) -> serde_json::Result<String> {
         const FIXED: &str = r#"{"primitives":[
             {"shape":"ellipsoid","part":"BODY","center":[0,1,0],"size":[1,1,1.2]},
@@ -2066,7 +2124,7 @@ impl App {
             .as_ref()
             .and_then(|c| c.find(DUCK_ASSET).ok().flatten())
             .and_then(|meta| {
-                let path = self.paths.assets_processed().join(&meta.model);
+                let path = self.asset_model_path(&meta)?;
                 let loaded = self.load_glb_resources(&path, [1.0, 1.0, 1.0, 1.0]).ok()?;
                 let (loaded, _material, _label) = loaded;
                 let character = ai_contract::detect_character(&[meta.display_name.as_str()]);
@@ -2327,6 +2385,16 @@ impl App {
             part_placements: self.editable_mesh.part_placements.clone(),
         });
         proj.part_clips = self.part_clips.clone();
+        proj.ai_chat = self.project_chat();
+        proj.part_rig = (self.editable_mesh.rig != self.mesh_original_rig).then(|| {
+            project_format::ProjectPartRig::from_rig(
+                &self.editable_mesh.rig,
+                &animation::segment::default_labels(
+                    &self.mesh_parts,
+                    self.editable_mesh.positions.len(),
+                ),
+            )
+        });
         proj.skeleton = skeleton;
         proj.poses = poses;
         proj.clips = clips;
@@ -3491,9 +3559,13 @@ impl App {
             }
             SidePanelAction::AiSendMessage(_) => {}
             SidePanelAction::AiClearChat => {
-                self.ai_chat.clear();
-                self.clear_ai_proposal_state();
+                if self.ai_turn.is_none() {
+                    self.ai_chat.clear(&self.chat_store);
+                    self.ai_notice = None;
+                }
             }
+            SidePanelAction::AiCancel => self.cancel_ai_turn(),
+            SidePanelAction::AiUndoApplied => self.undo_ai_notice(),
             SidePanelAction::AiSetModel(model) => {
                 self.config.editor.ai_model = model;
             }
@@ -3509,6 +3581,24 @@ impl App {
                 self.config.editor.chatgpt_plan_notice_shown = true;
             }
             SidePanelAction::SelectPart(part) => self.selected_part = part,
+            SidePanelAction::SetPartPivot { part, pivot } => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::PartSetPivot(commands::PartSetPivotPayload { part, pivot }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    self.toast_error(format!("Could not set the pivot: {e}"), 4);
+                }
+            }
+            SidePanelAction::MergePart(part) => {
+                let env = self.command(
+                    CommandSource::Ui,
+                    CommandPayload::PartMerge(commands::PartMergePayload { part }),
+                );
+                if let Err(e) = self.execute_command(env) {
+                    self.toast_error(format!("Could not merge the part: {e}"), 5);
+                }
+            }
             SidePanelAction::PlacePart {
                 part,
                 center,
@@ -3536,19 +3626,6 @@ impl App {
                 if let Err(e) = self.execute_command(env) {
                     self.toast_error(format!("Delete failed: {e}"), 4);
                 }
-            }
-            SidePanelAction::AiDryRunProposal => {
-                self.handle_ai_dry_run_proposal();
-            }
-            SidePanelAction::AiApplyProposal => {
-                self.handle_ai_apply_proposal();
-            }
-            SidePanelAction::AiSaveProposalAsScript => {
-                self.handle_ai_save_proposal_as_script();
-            }
-            SidePanelAction::AiRejectProposal => {
-                self.clear_ai_proposal_state();
-                self.toast_info("Dismissed AI proposal", 2);
             }
         }
     }
@@ -3723,6 +3800,20 @@ impl App {
                 problems.push("the model file changed, so the saved sculpt was not applied".into());
             }
         }
+        if let Some(saved) = &proj.part_rig {
+            let defaults = animation::segment::default_labels(
+                &self.mesh_parts,
+                self.editable_mesh.positions.len(),
+            );
+            match saved.to_rig(&defaults) {
+                Some(rig) => {
+                    self.editable_mesh.rig = rig;
+                    self.upload_editable_mesh_skin();
+                }
+                None => problems
+                    .push("the model file changed, so the saved part split was not applied".into()),
+            }
+        }
 
         self.current_character_id = None;
         if !proj.avatar.character_name.is_empty() {
@@ -3855,6 +3946,7 @@ impl App {
 
         // Part clips: keep those whose parts this model still has.
         let part_names = self.movable_part_names();
+        let part_names: Vec<&str> = part_names.iter().map(String::as_str).collect();
         let (valid, invalid): (Vec<_>, Vec<_>) = proj
             .part_clips
             .iter()
@@ -3873,6 +3965,10 @@ impl App {
         }
         self.apply_face_expression(self.avatar.expression);
         self.reblend_face_texture();
+
+        if !proj.ai_chat.is_empty() {
+            self.restore_project_chat(&proj.ai_chat);
+        }
 
         self.export_options.size = proj.export.export_size;
         self.export_options.transparent_background = proj.export.export_transparent;
@@ -4001,13 +4097,8 @@ impl App {
         }
     }
 
+    /// Live context for the system prompt.
     fn build_live_context(&self) -> LiveContext {
-        self.build_live_context_with(Vec::new())
-    }
-
-    /// Live context for the prompt; `view_labels` name the pictures attached
-    /// to the message.
-    fn build_live_context_with(&self, view_labels: Vec<String>) -> LiveContext {
         let current_mode = serde_json::to_value(self.current_mode)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
@@ -4118,8 +4209,17 @@ impl App {
                     center: p.center.to_array(),
                     size: p.size.to_array(),
                     vertex_count: p.vertex_count,
+                    parent: p.parent,
+                    pivot: p.pivot.to_array(),
+                    segment: p.segment,
                 })
                 .collect(),
+            segmentation: if self.mesh_parts.is_empty() || self.mesh_parts.iter().all(|p| p.skinned)
+            {
+                String::new()
+            } else {
+                self.segmentation_analysis().prompt_text()
+            },
             model_bounds: self
                 .model_bounds()
                 .filter(|_| !self.mesh_parts.is_empty())
@@ -4135,271 +4235,7 @@ impl App {
                     tracks_json: serde_json::to_string(&c.tracks).unwrap_or_default(),
                 })
                 .collect(),
-            view_labels,
         }
-    }
-
-    fn clear_ai_proposal_state(&mut self) {
-        self.ai_response = None;
-        self.ai_proposal_dry_run = None;
-        self.ai_proposal_applied = false;
-    }
-
-    fn current_ai_proposal(&self) -> Option<&AiCommandProposal> {
-        self.ai_response.as_ref()?.proposal.as_ref()
-    }
-
-    fn proposal_script_name(&self, proposal: &AiCommandProposal) -> String {
-        if proposal.summary.trim().is_empty() {
-            format!("AI Proposal {}", timestamp_millis())
-        } else {
-            proposal.summary.clone()
-        }
-    }
-
-    fn ai_proposal_json(&self) -> serde_json::Result<String> {
-        serde_json::to_string_pretty(&json!({
-            "kind": self.ai_response.as_ref().map(|r| &r.kind),
-            "chatText": self.ai_response.as_ref().map(|r| r.chat_text.clone()).unwrap_or_default(),
-            "rawText": self.ai_response.as_ref().map(|r| r.raw_text.clone()).unwrap_or_default(),
-            "parseError": self.ai_response.as_ref().and_then(|r| r.parse_error.clone()),
-            "proposal": self.ai_response.as_ref().and_then(|r| r.proposal.clone()),
-            "dryRun": self.ai_proposal_dry_run.clone(),
-        }))
-    }
-
-    fn refresh_ai_proposal_analysis(&mut self) {
-        let Some(proposal) = self.current_ai_proposal().cloned() else {
-            self.ai_proposal_dry_run = None;
-            return;
-        };
-        let Some(router) = self.command_router.as_ref() else {
-            self.ai_proposal_dry_run = None;
-            return;
-        };
-        let script = proposal.to_script(self.proposal_script_name(&proposal));
-        let mut report = router.dry_run_batch(self, &script);
-        // Commands the assistant may not use fail the dry-run.
-        for (index, step) in proposal.commands.iter().enumerate() {
-            if ai::forbidden_for_ai(step.name) {
-                if let Some(step_report) = report.reports.get_mut(index) {
-                    step_report.valid = false;
-                    step_report.predicted_changes.clear();
-                    step_report.diagnostics.push(commands::ValidationWarning {
-                        code: "NOT_FOR_AI".into(),
-                        message: format!(
-                            "{} is not available to the assistant; place parts with part.place",
-                            step.name.as_str()
-                        ),
-                        severity: commands::ValidationSeverity::Error,
-                    });
-                }
-            }
-        }
-        report.error_count = report.reports.iter().filter(|r| !r.valid).count();
-        report.valid = report.error_count == 0;
-        self.ai_proposal_dry_run = Some(report.clone());
-        if let Some(parsed) = self.ai_response.as_mut() {
-            if let Some(proposal) = parsed.proposal.as_mut() {
-                proposal.predicted_changes = report
-                    .reports
-                    .iter()
-                    .flat_map(|r| r.predicted_changes.clone())
-                    .collect();
-                proposal.warnings.retain(|w| !w.starts_with("dry-run: "));
-                proposal.errors.retain(|e| !e.starts_with("dry-run: "));
-                for (index, step_report) in report.reports.iter().enumerate() {
-                    for diag in &step_report.diagnostics {
-                        let line = format!(
-                            "dry-run: step {} {}: {}",
-                            index + 1,
-                            step_report.command_name,
-                            diag.message
-                        );
-                        match diag.severity {
-                            commands::ValidationSeverity::Info
-                            | commands::ValidationSeverity::Warning => {
-                                proposal.warnings.push(line);
-                            }
-                            commands::ValidationSeverity::Error
-                            | commands::ValidationSeverity::Fatal => {
-                                proposal.errors.push(line);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn process_latest_ai_response(&mut self) {
-        let Some(message) = self
-            .ai_chat
-            .messages
-            .iter()
-            .rev()
-            .find(|m| matches!(m.role, ai_chat::MessageRole::Assistant))
-        else {
-            self.clear_ai_proposal_state();
-            return;
-        };
-        let prompt = self
-            .ai_chat
-            .messages
-            .iter()
-            .rev()
-            .find(|m| matches!(m.role, ai_chat::MessageRole::User))
-            .map(|m| m.content.clone())
-            .unwrap_or_default();
-        let mut parsed = ai_proposal::parse_ai_response(&prompt, &message.content);
-        if let Some(proposal) = parsed.proposal.as_mut() {
-            proposal.id = format!("proposal_{}", self.next_command_id());
-        }
-        self.ai_response = Some(parsed);
-        self.refresh_ai_proposal_analysis();
-        // "Auto fix": undoable edits that pass the dry-run run right away, as
-        // one undo step; anything else waits for the Apply click.
-        if self.proposal_auto_applicable() {
-            self.apply_ai_proposal(true);
-        }
-    }
-
-    fn poll_ai_response(&mut self) -> bool {
-        if !self.ai_chat.poll_response() {
-            return false;
-        }
-        self.process_latest_ai_response();
-        true
-    }
-
-    fn handle_ai_dry_run_proposal(&mut self) {
-        if self.current_ai_proposal().is_none() {
-            self.toast_info("No AI proposal to dry-run", 2);
-            return;
-        }
-        self.refresh_ai_proposal_analysis();
-        if self
-            .ai_proposal_dry_run
-            .as_ref()
-            .map(|r| r.valid)
-            .unwrap_or(false)
-        {
-            self.toast_success("AI proposal dry-run passed", 2);
-        } else {
-            self.toast_info("AI proposal dry-run needs review", 3);
-        }
-    }
-
-    fn handle_ai_apply_proposal(&mut self) {
-        let Some(proposal) = self.current_ai_proposal() else {
-            self.toast_info("No AI proposal to apply", 2);
-            return;
-        };
-        if self.ai_proposal_applied {
-            self.toast_info("This proposal was already applied", 2);
-            return;
-        }
-        let groupable = proposal.commands.iter().all(|s| {
-            !matches!(
-                s.name,
-                commands::CommandName::HistoryUndo
-                    | commands::CommandName::HistoryRedo
-                    | commands::CommandName::LegacyUndoable
-                    | commands::CommandName::ProjectNew
-                    | commands::CommandName::ProjectOpen
-                    | commands::CommandName::ProjectSave
-                    | commands::CommandName::ProjectSaveAs
-                    | commands::CommandName::ProjectClose
-                    | commands::CommandName::ProjectValidate
-            )
-        });
-        let proposal = proposal.clone();
-        if let Some(report) = self.ai_proposal_dry_run.as_ref() {
-            if !report.valid {
-                self.toast_error("AI proposal has dry-run errors", 3);
-                return;
-            }
-        }
-        if groupable {
-            self.apply_ai_proposal(false);
-            return;
-        }
-        for step in &proposal.commands {
-            let env = self.command(CommandSource::AiPrompt, step.payload.clone());
-            if let Err(err) = self.execute_command(env) {
-                self.toast_error(format!("AI proposal failed: {err}"), 4);
-                return;
-            }
-        }
-        self.ai_proposal_applied = true;
-        self.toast_success(
-            format!(
-                "Applied AI proposal ({} command(s))",
-                proposal.commands.len()
-            ),
-            3,
-        );
-    }
-
-    fn handle_ai_save_proposal_as_script(&mut self) {
-        let Some(proposal) = self.current_ai_proposal().cloned() else {
-            self.toast_info("No AI proposal to save", 2);
-            return;
-        };
-        let script = proposal.to_script(self.proposal_script_name(&proposal));
-        let dir = self.paths.user_data.join("scripts");
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.toast_error(format!("Could not create scripts dir: {err}"), 4);
-            return;
-        }
-        let path = dir.join(format!("ai_proposal_{}.json", timestamp_millis()));
-        match script.to_json() {
-            Ok(body) => match std::fs::write(&path, body) {
-                Ok(_) => self.toast_success(format!("Saved AI proposal to {}", path.display()), 4),
-                Err(err) => self.toast_error(format!("Could not save script: {err}"), 4),
-            },
-            Err(err) => self.toast_error(format!("Could not serialize script: {err}"), 4),
-        }
-    }
-
-    fn handle_ai_send(&mut self, text: String) {
-        let (client, model) = match self.ai_request_target() {
-            Ok(target) => target,
-            Err(reason) => {
-                self.ai_chat.last_error = Some(reason);
-                return;
-            }
-        };
-        self.clear_ai_proposal_state();
-        self.ai_notice = None;
-        self.ai_chat.messages.push(ai_chat::AiMessage {
-            role: ai_chat::MessageRole::User,
-            content: text,
-        });
-        self.ai_chat.is_loading = true;
-        self.ai_chat.last_error = None;
-
-        // Pictures of the model as it is now, so the assistant can judge it.
-        let views = if self.mesh_parts.is_empty() && self.editable_mesh.positions.is_empty() {
-            Vec::new()
-        } else {
-            self.ai_views(ai::AI_VIEW_SIZE)
-        };
-        let labels: Vec<String> = views.iter().map(|v| v.label.to_string()).collect();
-        let system = ai_contract::build_system_prompt(&self.build_live_context_with(labels));
-        let images = views.into_iter().map(|v| v.png).collect();
-
-        let result: ai_chat::PendingSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        self.ai_chat.pending = Some(std::sync::Arc::clone(&result));
-        ai_chat::send_request(
-            client,
-            model,
-            system,
-            self.ai_chat.messages.clone(),
-            images,
-            result,
-            self.egui_ctx.clone(),
-        );
     }
 
     /// Kick off AI mesh generation from the currently-loaded model's detected
@@ -4443,12 +4279,11 @@ impl App {
         self.mesh_gen_pending = Some(std::sync::Arc::clone(&result));
         self.mesh_gen_loading = true;
         self.toast_info("Generating mesh from the loaded model…", 2);
-        ai_chat::send_request(
+        ai_chat::send_oneshot(
             client,
             model,
             system,
             messages,
-            Vec::new(),
             result,
             self.egui_ctx.clone(),
         );
@@ -4978,7 +4813,10 @@ impl App {
             return;
         };
 
-        let path = self.paths.assets_processed().join(&meta.model);
+        let Some(path) = self.asset_model_path(&meta) else {
+            self.panel_status.last_error = Some(format!("Asset '{id}' has an unsafe model path"));
+            return;
+        };
         let slot_kind = Slot::from_asset_category(meta.category);
 
         match slot_kind {
@@ -5010,6 +4848,7 @@ impl App {
                             loaded.parts,
                             loaded.cpu_normals,
                         );
+                        self.install_loaded_rig(loaded.rig, loaded.part_clips);
                         self.model_source = ModelSource::Asset(meta.id.clone());
                         self.static_asset_id = Some(meta.id.clone());
                         self.frame_static_model();
@@ -5072,6 +4911,7 @@ impl App {
                         loaded.parts,
                         loaded.cpu_normals,
                     );
+                    self.install_loaded_rig(loaded.rig, loaded.part_clips);
                     self.frame_static_model();
                 }
                 self.model_source = ModelSource::File(path);
@@ -5250,7 +5090,7 @@ impl App {
                 .catalog
                 .as_ref()
                 .and_then(|c| c.find(id).ok().flatten())
-                .map(|meta| self.paths.assets_processed().join(meta.model))
+                .and_then(|meta| self.asset_model_path(&meta))
                 .ok_or_else(|| format!("asset '{id}' is not in the catalog"))?,
             ModelSource::File(path) => path.clone(),
             ModelSource::Generated => {
@@ -5272,12 +5112,14 @@ impl App {
         let normals = (self.editable_mesh.normals.len() == self.editable_mesh.positions.len())
             .then_some(self.editable_mesh.normals.as_slice());
         let animations = self.part_animations_for_export();
-        let patched = export::gltf::export_glb(
+        let rig = self.rig_export();
+        let patched = export::gltf::export_glb_with_rig(
             &bytes,
             &self.mesh_parts,
             &self.editable_mesh.positions,
             normals,
             &animations,
+            rig.as_ref(),
         )
         .map_err(|e| e.to_string())?;
         std::fs::write(destination, patched)
@@ -5465,9 +5307,9 @@ impl App {
         let dry_run_path = out_dir.join("latest_dry_run.json");
         std::fs::write(&dry_run_path, self.dry_run_json()?)?;
         paths.push(dry_run_path);
-        let ai_proposal_path = out_dir.join("latest_ai_proposal.json");
-        std::fs::write(&ai_proposal_path, self.ai_proposal_json()?)?;
-        paths.push(ai_proposal_path);
+        let ai_tools_path = out_dir.join("latest_ai_tools.json");
+        std::fs::write(&ai_tools_path, self.ai_tools_json()?)?;
+        paths.push(ai_tools_path);
         if self.model_source != ModelSource::Placeholder {
             let model_path = out_dir.join("latest_model.glb");
             self.export_model_glb(&model_path)
@@ -5789,7 +5631,9 @@ impl App {
             self.ensure_chatgpt();
         }
         self.fill_chatgpt_status();
-        self.panel_status.ai_proposal_applied = self.ai_proposal_applied;
+        self.panel_status.ai_chat_label = self.ai_chat.label.clone();
+        self.panel_status.ai_activity = self.ai_chat.activity.clone();
+        self.panel_status.my_library = self.my_library.clone();
         self.panel_status.ai_notice = self.ai_notice.clone();
         self.panel_status.ai_notice_can_undo = self.ai_notice_undo_len.is_some()
             && self
@@ -5800,16 +5644,21 @@ impl App {
             && self.panel_status.can_undo;
 
         // Parts panel.
-        self.panel_status.parts = self
-            .part_infos()
+        self.panel_status.parts = parts::tree_order(self.part_infos())
             .into_iter()
-            .map(|info| ui::PartRow {
+            .map(|(info, depth)| ui::PartRow {
                 rotation_degrees: info.placement.euler_degrees(),
                 scale: info.placement.scale,
-                moved: !info.placement.is_identity() || self.part_moved(&info.name),
+                moved: !info.placement.is_identity()
+                    || (!info.segment && self.part_moved(&info.name)),
                 center: info.center.to_array(),
                 size: info.size.to_array(),
                 movable: info.movable,
+                parent: info.parent,
+                depth,
+                pivot: info.pivot.to_array(),
+                segment: info.segment,
+                vertex_count: info.vertex_count,
                 name: info.name,
             })
             .collect();
@@ -5835,79 +5684,6 @@ impl App {
             })
             .collect();
         self.panel_status.part_clip_playing = playing.is_some();
-        self.panel_status.ai_response_kind = self
-            .ai_response
-            .as_ref()
-            .map(|r| match r.kind {
-                AiResponseKind::Chat => "chat",
-                AiResponseKind::CommandProposal => "command_proposal",
-                AiResponseKind::ParseError => "parse_error",
-            })
-            .unwrap_or("chat")
-            .to_string();
-        self.panel_status.ai_proposal_parse_error = self
-            .ai_response
-            .as_ref()
-            .and_then(|r| r.parse_error.clone());
-        self.panel_status.ai_has_proposal = self.current_ai_proposal().is_some();
-        self.panel_status.ai_proposal_valid = self
-            .ai_proposal_dry_run
-            .as_ref()
-            .map(|r| r.valid)
-            .unwrap_or(false);
-        self.panel_status.ai_proposal_summary = self
-            .current_ai_proposal()
-            .map(|p| p.summary.clone())
-            .unwrap_or_default();
-        self.panel_status.ai_proposal_requires_approval = self
-            .current_ai_proposal()
-            .map(|p| p.requires_user_approval)
-            .unwrap_or(false);
-        self.panel_status.ai_proposal_confidence =
-            self.current_ai_proposal().and_then(|p| p.confidence);
-        self.panel_status.ai_proposal_commands = self
-            .current_ai_proposal()
-            .map(|proposal| {
-                proposal
-                    .commands
-                    .iter()
-                    .map(|step| AiProposalCommandRow {
-                        command_name: step.name.as_str().to_string(),
-                        comment: step.comment.clone().unwrap_or_default(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.panel_status.ai_proposal_changes = self
-            .ai_proposal_dry_run
-            .as_ref()
-            .map(|report| {
-                report
-                    .reports
-                    .iter()
-                    .flat_map(|r| {
-                        r.predicted_changes.iter().map(|change| {
-                            let before = change.before.clone().unwrap_or_else(|| "?".to_string());
-                            let after = change.after.clone().unwrap_or_else(|| "?".to_string());
-                            match &change.note {
-                                Some(note) => {
-                                    format!("{}: {} -> {} ({})", change.target, before, after, note)
-                                }
-                                None => format!("{}: {} -> {}", change.target, before, after),
-                            }
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.panel_status.ai_proposal_warnings = self
-            .current_ai_proposal()
-            .map(|p| p.warnings.clone())
-            .unwrap_or_default();
-        self.panel_status.ai_proposal_errors = self
-            .current_ai_proposal()
-            .map(|p| p.errors.clone())
-            .unwrap_or_default();
     }
 
     /// Runs one frame. Returns any side-panel action the user triggered so
@@ -5955,6 +5731,19 @@ impl App {
                 (Vec::new(), [0.0, 0.0])
             };
 
+        // The selected part's vertices (brighter = more weight), at rest.
+        let part_highlight: Vec<([f32; 2], f32)> = match self.selected_part.as_deref() {
+            Some(name) if !self.part_clip_playing() && mesh_overlay_dots.is_empty() => {
+                let screen = self.mesh_edit_screen_positions();
+                self.part_highlight_weights(name)
+                    .into_iter()
+                    .filter_map(|(v, w)| screen.get(v).copied().flatten().map(|p| (p, w)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let part_highlight_origin = [self.mesh_edit_viewport[0], self.mesh_edit_viewport[1]];
+
         // --- 1. Run an egui frame --------------------------------------------
         let window = self.window.as_ref()?;
         let egui_state = self.egui_state.as_mut()?;
@@ -6000,6 +5789,24 @@ impl App {
                         egui::Color32::from_rgb(80, 180, 255)
                     };
                     painter.circle_filled(egui::pos2(px, py), dot.radius, color);
+                }
+            }
+
+            if !part_highlight.is_empty() {
+                let ppp = ctx.pixels_per_point();
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("part_highlight_overlay"),
+                ));
+                for (p, w) in &part_highlight {
+                    let px = (part_highlight_origin[0] + p[0]) / ppp;
+                    let py = (part_highlight_origin[1] + p[1]) / ppp;
+                    let alpha = (60.0 + 195.0 * w.clamp(0.0, 1.0)) as u8;
+                    painter.circle_filled(
+                        egui::pos2(px, py),
+                        1.5 + 1.5 * w,
+                        egui::Color32::from_rgba_unmultiplied(255, 140, 30, alpha),
+                    );
                 }
             }
 
@@ -6137,8 +5944,9 @@ impl App {
             None
         };
 
-        // Stage 36 — cache projection state for Mesh Edit picking/dragging.
-        if self.current_mode == EditorMode::MeshEdit {
+        // Stage 36 — cache projection state for Mesh Edit picking/dragging
+        // (and the selected part's highlight).
+        if self.current_mode == EditorMode::MeshEdit || self.selected_part.is_some() {
             let body_model = slot_models
                 .iter()
                 .find(|(s, _)| *s == Slot::Body)
@@ -6336,6 +6144,12 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        if let Some(path) = self.startup_open_glb.take() {
+            self.load_custom_glb(Path::new(&path));
+            if let Some(error) = self.panel_status.last_error.clone() {
+                warn!(%error, "startup --open-glb failed");
+            }
+        }
         // Stage 30: if --project was provided, open it on startup.
         if let Some(path) = self.startup_project_path.take() {
             let env = self.command(
@@ -6394,7 +6208,7 @@ impl ApplicationHandler for App {
                 }
                 event_loop.exit();
             }
-            StartupMode::Interactive => {}
+            StartupMode::Interactive => self.start_control_server(),
         }
     }
 
@@ -6445,12 +6259,12 @@ impl ApplicationHandler for App {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::RedrawRequested => {
-                // Stage 31: integrate any completed AI response.
-                if self.poll_ai_response() {
-                    if let Some(w) = self.window.as_ref() {
-                        w.request_redraw();
-                    }
-                }
+                // Tool calls from MCP clients and from the assistant's turn run
+                // here, on the UI thread, before the frame is drawn.
+                self.drain_control();
+                self.poll_ai_turn();
+                self.sync_ai_chat();
+                self.poll_library();
                 if self.poll_chatgpt() {
                     if let Some(w) = self.window.as_ref() {
                         w.request_redraw();
@@ -6593,6 +6407,10 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.ai_chat.save(&self.chat_store);
+        if let Some(server) = self.control.take() {
+            server.shutdown();
+        }
         if let Err(e) = self.config.save(&self.paths.settings()) {
             warn!("could not save settings: {e}");
         }
@@ -7797,6 +7615,43 @@ impl CommandRuntime for App {
         self.check_create_part_clip(payload, existing_ids)
     }
 
+    fn validate_animation_create_part_clip_after(
+        &self,
+        payload: &commands::AnimationCreatePartClipPayload,
+        existing_ids: &[String],
+        added_parts: &[String],
+        removed_parts: &[String],
+    ) -> ValidationResult {
+        self.check_create_part_clip_after(payload, existing_ids, added_parts, removed_parts)
+    }
+
+    fn validate_part_segment(&self, payload: &commands::PartSegmentPayload) -> ValidationResult {
+        self.check_part_segment(payload)
+    }
+
+    fn part_segment(&mut self, payload: &commands::PartSegmentPayload) -> Result<(), CommandError> {
+        self.apply_part_segment(payload)
+    }
+
+    fn validate_part_set_pivot(&self, payload: &commands::PartSetPivotPayload) -> ValidationResult {
+        self.check_part_set_pivot(payload)
+    }
+
+    fn part_set_pivot(
+        &mut self,
+        payload: &commands::PartSetPivotPayload,
+    ) -> Result<(), CommandError> {
+        self.apply_part_set_pivot(payload)
+    }
+
+    fn validate_part_merge(&self, payload: &commands::PartMergePayload) -> ValidationResult {
+        self.check_part_merge(payload)
+    }
+
+    fn part_merge(&mut self, payload: &commands::PartMergePayload) -> Result<(), CommandError> {
+        self.apply_part_merge(payload)
+    }
+
     fn animation_create_part_clip(
         &mut self,
         payload: &commands::AnimationCreatePartClipPayload,
@@ -8063,7 +7918,10 @@ impl CommandRuntime for App {
             CommandPayload::PartPlace(_)
             | CommandPayload::PartReset(_)
             | CommandPayload::AnimationCreatePartClip(_)
-            | CommandPayload::AnimationDeletePartClip(_) => self.preview_part_payload(payload),
+            | CommandPayload::AnimationDeletePartClip(_)
+            | CommandPayload::PartSegment(_)
+            | CommandPayload::PartSetPivot(_)
+            | CommandPayload::PartMerge(_) => self.preview_part_payload(payload),
             _ => Vec::new(),
         }
     }

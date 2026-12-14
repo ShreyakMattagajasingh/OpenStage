@@ -259,6 +259,9 @@ pub struct EditableMesh {
     /// How each placed part sits relative to the file, accumulated over
     /// `part.place` edits (shown in the Parts panel). Absent = as loaded.
     pub part_placements: BTreeMap<String, PartPlacement>,
+    /// Segmented parts, pivots and per-vertex skin influences (see
+    /// `animation::segment`). Default = the model's parts as loaded.
+    pub rig: animation::PartRig,
 }
 
 /// Accumulated rotation and uniform scale of a part since it was loaded.
@@ -320,6 +323,7 @@ impl EditableMesh {
         self.selected_vertex = None;
         self.normals.clear();
         self.part_placements.clear();
+        self.rig = animation::PartRig::default();
     }
 
     /// Track normals (ignored unless there is one per vertex).

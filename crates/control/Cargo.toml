@@ -1,0 +1,17 @@
+[package]
+name = "control"
+description = "Lets an external process (the MCP server) drive the running OpenStage app over loopback TCP: token auth, discovery file, UI-thread dispatch queue, client, launcher."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ai_tools   = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }
+dirs       = { workspace = true }
+ring       = "0.17"

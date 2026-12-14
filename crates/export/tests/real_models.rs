@@ -151,6 +151,7 @@ fn helicopter_clip_exports_as_node_animation() {
         .map(|p| PartPivot {
             name: &p.name,
             center: p.center(),
+            parent: None,
         })
         .collect();
     let model_center = parsed
@@ -173,6 +174,7 @@ fn helicopter_clip_exports_as_node_animation() {
         name: clip.name.clone(),
         times: times.clone(),
         part_matrices: part_matrices.clone(),
+        looping: true,
     };
     let out = export_glb(
         &source,
@@ -227,11 +229,13 @@ fn skinned_rig_cannot_be_moved_as_rigid_parts() {
     let pivots = [PartPivot {
         name: &parsed.parts[0].name,
         center: parsed.parts[0].center(),
+        parent: None,
     }];
     let animation = PartAnimation {
         name: "c".into(),
         times: vec![0.0],
         part_matrices: vec![sample_part_clip(&clip, 0.0, &pivots, Vec3::ZERO)],
+        looping: false,
     };
     let err = export_glb(&source, &parsed.parts, &positions, None, &[animation]).unwrap_err();
     assert!(

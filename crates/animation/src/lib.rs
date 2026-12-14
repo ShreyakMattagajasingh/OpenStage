@@ -9,6 +9,7 @@ pub mod debug;
 pub mod model_part;
 pub mod part_clip;
 pub mod player;
+pub mod segment;
 pub mod skeleton;
 pub mod skinning;
 
@@ -19,5 +20,10 @@ pub use part_clip::{
     PartClipError, PartPivot, PartTrack,
 };
 pub use player::AnimationPlayer;
+pub use segment::{
+    compute_skin, merge_segment, segment_part, ComponentRef, NewPartSpec, PartRig, RegionMap,
+    RigPart, SegmentError, SegmentOutcome, SegmentPart, SegmentRequest, Selection, Shape,
+    VertexSkin,
+};
 pub use skeleton::{Bone, BoneIndex, Skeleton, SkeletonParseError};
 pub use skinning::{SkinningError, SkinningPalette, MAX_BONES};

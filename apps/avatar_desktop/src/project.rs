@@ -42,6 +42,11 @@ pub struct ProjectFileV1 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_clips: Vec<animation::PartClip>,
 
+    /// Segmented parts, pivots and skin weights (`part.segment`,
+    /// `part.set_pivot`). Absent when the model's parts are as loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_rig: Option<ProjectPartRig>,
+
     #[serde(default)]
     pub skeleton: ProjectSkeletonState,
 
@@ -60,6 +65,10 @@ pub struct ProjectFileV1 {
     #[serde(default)]
     pub export: ProjectExportSettings,
 
+    /// The assistant's conversation about this project's model (text only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_chat: Vec<ProjectChatMessage>,
+
     /// Free-text AI / script notes attached to the project.
     #[serde(default)]
     pub notes: Vec<String>,
@@ -71,6 +80,13 @@ pub struct ProjectFileV1 {
     /// Captures any unknown keys written by a newer tool version.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// One message of the saved conversation: `role` is `user` or `assistant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectChatMessage {
+    pub role: String,
+    pub text: String,
 }
 
 impl ProjectFileV1 {
@@ -87,6 +103,8 @@ impl ProjectFileV1 {
             model: None,
             mesh_edit: None,
             part_clips: Vec::new(),
+            ai_chat: Vec::new(),
+            part_rig: None,
             skeleton: ProjectSkeletonState::default(),
             poses: Vec::new(),
             clips: Vec::new(),
@@ -153,6 +171,91 @@ pub struct ProjectMeshEdit {
     /// Parts panel.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub part_placements: BTreeMap<String, crate::mesh_edit::PartPlacement>,
+}
+
+/// The model's part rig as saved: segments, pivots, and the influences of
+/// every vertex whose skin differs from "its own mesh part, fully".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPartRig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<animation::SegmentPart>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mesh_pivots: BTreeMap<String, [f32; 3]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mesh_parents: BTreeMap<String, String>,
+    /// Vertex count of the model the weights belong to.
+    pub vertex_count: usize,
+    /// `[vertex, joints, weights]` for the vertices that differ from the
+    /// default; `joints[0]` is the vertex's dominant part (palette slot).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skin: Vec<ProjectVertexSkin>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ProjectVertexSkin {
+    pub v: u32,
+    pub j: [u16; 4],
+    pub w: [f32; 4],
+}
+
+impl ProjectPartRig {
+    /// Save `rig` for a model whose default labels are `defaults`.
+    pub fn from_rig(rig: &animation::PartRig, defaults: &[u16]) -> Self {
+        let skin = if rig.skin.len() == defaults.len() {
+            rig.skin
+                .iter()
+                .zip(defaults)
+                .enumerate()
+                .filter(|(_, (s, d))| **s != animation::VertexSkin::hard(**d))
+                .map(|(v, (s, _))| ProjectVertexSkin {
+                    v: v as u32,
+                    j: s.joints,
+                    w: s.weights,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            segments: rig.segments.clone(),
+            mesh_pivots: rig.mesh_pivots.clone(),
+            mesh_parents: rig.mesh_parents.clone(),
+            vertex_count: defaults.len(),
+            skin,
+        }
+    }
+
+    /// Rebuild the rig for a model whose default labels are `defaults`;
+    /// `None` when the vertex count no longer matches.
+    pub fn to_rig(&self, defaults: &[u16]) -> Option<animation::PartRig> {
+        if self.vertex_count != defaults.len()
+            || self.skin.iter().any(|s| s.v as usize >= defaults.len())
+        {
+            return None;
+        }
+        let mut rig = animation::PartRig {
+            segments: self.segments.clone(),
+            mesh_pivots: self.mesh_pivots.clone(),
+            mesh_parents: self.mesh_parents.clone(),
+            ..Default::default()
+        };
+        if !self.segments.is_empty() {
+            let mut skin: Vec<animation::VertexSkin> = defaults
+                .iter()
+                .map(|&d| animation::VertexSkin::hard(d))
+                .collect();
+            for s in &self.skin {
+                skin[s.v as usize] = animation::VertexSkin {
+                    joints: s.j,
+                    weights: s.w,
+                };
+            }
+            rig.labels = skin.iter().map(|s| s.joints[0]).collect();
+            rig.skin = skin;
+        }
+        Some(rig)
+    }
 }
 
 fn default_expression() -> String {

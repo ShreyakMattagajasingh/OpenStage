@@ -14,7 +14,8 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chatgpt::{
-    default_model, ApiErrorKind, CancelToken, ChatGpt, ChatMessage, Config, Endpoints, Error, Model,
+    default_model, ApiErrorKind, CancelToken, ChatGpt, ChatMessage, Config, Endpoints, Error,
+    FunctionCall, Model,
 };
 use rsa::pkcs1v15::SigningKey;
 use rsa::sha2::Sha256;
@@ -87,6 +88,8 @@ struct MockState {
     responses_bodies: Vec<Value>,
     responses_auth: Vec<String>,
     sse: Vec<String>,
+    /// One entry per `/v1/responses` call, consumed in order; `sse` once empty.
+    sse_script: std::collections::VecDeque<Vec<String>>,
     responses_error: Option<(u16, String)>,
     models_body: String,
     jwks_fetches: u32,
@@ -123,6 +126,7 @@ impl Mock {
             responses_bodies: vec![],
             responses_auth: vec![],
             sse: ok_sse(&["Hello", ", world"]),
+            sse_script: Default::default(),
             responses_error: None,
             models_body: json!({"models":[
                 {"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"},
@@ -426,7 +430,10 @@ fn handle(mut conn: TcpStream, st: Arc<Mutex<MockState>>) {
             if let Some((code, b)) = s.responses_error.clone() {
                 return reply(&mut conn, code, "application/json", &b);
             }
-            let chunks = s.sse.clone();
+            let chunks = match s.sse_script.pop_front() {
+                Some(c) => c,
+                None => s.sse.clone(),
+            };
             drop(s);
             let _ = conn.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
@@ -1140,4 +1147,319 @@ fn debug_output_redacts_tokens() {
     let client = signed_in(&mock, &dir);
     let e = Error::SessionExpired;
     assert_no_secret(&format!("{e:?} {:?}", client.account()));
+}
+
+// ---------------------------------------------------------------------------
+// Function tools
+
+fn ev(v: Value) -> String {
+    format!("event: {}\ndata: {}\n\n", v["type"].as_str().unwrap(), v)
+}
+
+/// A streamed response that calls `calls` (`call_id`, name, arguments); the
+/// arguments arrive in several deltas, the first call also after a
+/// reasoning item and some text.
+fn calls_sse(calls: &[(&str, &str, &str)], with_output: bool) -> Vec<String> {
+    let mut v = vec![ev(json!({"type":"response.created","response":{"id":"r"}}))];
+    v.push(ev(
+        json!({"type":"response.output_item.added","output_index":0,
+        "item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+    ));
+    v.push(ev(
+        json!({"type":"response.output_item.done","output_index":0,
+        "item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+    ));
+    v.push(ev(
+        json!({"type":"response.output_text.delta","delta":"Looking. "}),
+    ));
+    let mut output = vec![json!({"type":"reasoning","id":"rs_1","summary":[]})];
+    for (n, (call_id, name, args)) in calls.iter().enumerate() {
+        let i = n + 1;
+        let item = json!({"type":"function_call","id":format!("fc_{i}"),"call_id":call_id,
+            "name":name,"arguments":"","status":"in_progress"});
+        v.push(ev(
+            json!({"type":"response.output_item.added","output_index":i,"item":item}),
+        ));
+        // Split the arguments in the middle of a string, in three pieces.
+        let cut1 = args.len() / 3;
+        let cut2 = 2 * args.len() / 3;
+        for piece in [&args[..cut1], &args[cut1..cut2], &args[cut2..]] {
+            v.push(ev(json!({"type":"response.function_call_arguments.delta",
+                "item_id":format!("fc_{i}"),"output_index":i,"delta":piece})));
+        }
+        v.push(ev(json!({"type":"response.function_call_arguments.done",
+            "item_id":format!("fc_{i}"),"output_index":i,"arguments":args})));
+        let done = json!({"type":"function_call","id":format!("fc_{i}"),"call_id":call_id,
+            "name":name,"arguments":args,"status":"completed"});
+        v.push(ev(
+            json!({"type":"response.output_item.done","output_index":i,"item":done}),
+        ));
+        output.push(done);
+    }
+    let response = if with_output {
+        json!({"id":"r","status":"completed","output":output})
+    } else {
+        json!({"id":"r","status":"completed","output":[]})
+    };
+    v.push(ev(json!({"type":"response.completed","response":response})));
+    v
+}
+
+fn tool_defs() -> Vec<Value> {
+    vec![
+        json!({"type":"function","name":"get_scene_info","description":"d",
+        "parameters":{"type":"object","properties":{}},"strict":false}),
+    ]
+}
+
+#[test]
+fn tool_loop_runs_split_and_multiple_calls_and_sends_results_back() {
+    let mock = Mock::start();
+    let dir = TempDir::new();
+    let client = signed_in(&mock, &dir);
+    let args1 = r#"{"views":["front","side"],"size":256,"label":"héllo wörld 🙂"}"#;
+    let args2 = r#"{"commands":[{"name":"part.reset"}],"dry_run":true}"#;
+    {
+        let mut s = mock.s();
+        // The first answer lists the items only through the stream events.
+        s.sse_script
+            .push_back(calls_sse(&[("call_a", "render_views", args1)], false));
+        s.sse_script.push_back(calls_sse(
+            &[("call_b", "run_commands", args2), ("call_c", "undo", "{}")],
+            true,
+        ));
+        s.sse = ok_sse(&["All ", "done."]);
+    }
+    let seen = std::cell::RefCell::new(Vec::<FunctionCall>::new());
+    let mut deltas = String::new();
+    let run = client
+        .respond_with_tools(
+            "gpt-a",
+            "Be brief.",
+            &[ChatMessage::user("make it quack")],
+            &[],
+            &tool_defs(),
+            8,
+            &mut |d| deltas.push_str(d),
+            &mut |call| {
+                seen.borrow_mut().push(call.clone());
+                match call.name.as_str() {
+                    // Images come back as parts.
+                    "render_views" => json!([
+                        {"type":"input_text","text":"front view"},
+                        {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+                    ]),
+                    _ => json!(format!("ok:{}", call.name)),
+                }
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(run.steps, 3);
+    assert_eq!(run.tool_calls, 3);
+    assert_eq!(run.text, "Looking. \n\nLooking. \n\nAll done.");
+    assert_eq!(deltas, "Looking. Looking. All done.");
+    let seen = seen.into_inner();
+    assert_eq!(
+        seen.iter().map(|c| c.call_id.as_str()).collect::<Vec<_>>(),
+        ["call_a", "call_b", "call_c"]
+    );
+    // Arguments reassembled byte for byte, multi-byte characters included.
+    assert_eq!(seen[0].arguments, args1);
+    assert_eq!(seen[1].arguments, args2);
+
+    let s = mock.s();
+    let bodies: Vec<&Value> = s.responses_bodies.iter().collect();
+    assert_eq!(bodies.len(), 3);
+    for b in &bodies {
+        assert_eq!(b["tools"], json!(tool_defs()));
+        assert_eq!(b["store"], false);
+        assert_eq!(b["stream"], true);
+        assert_eq!(b["instructions"], "Be brief.");
+    }
+    assert_eq!(bodies[0]["input"].as_array().unwrap().len(), 1);
+    // Second request: user message, the function call (no ids, no
+    // reasoning item without encrypted content), its output (with images).
+    let input = bodies[1]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3, "{input:#?}");
+    assert_eq!(input[1]["type"], "function_call");
+    assert_eq!(input[1]["call_id"], "call_a");
+    assert_eq!(input[1]["name"], "render_views");
+    assert_eq!(input[1]["arguments"], args1);
+    assert!(input[1].get("id").is_none() && input[1].get("status").is_none());
+    assert_eq!(input[2]["type"], "function_call_output");
+    assert_eq!(input[2]["call_id"], "call_a");
+    assert_eq!(input[2]["output"][1]["type"], "input_image");
+    // Third request carries both rounds, outputs after their calls.
+    let input = bodies[2]["input"].as_array().unwrap();
+    let kinds: Vec<&str> = input.iter().map(|i| i["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "message",
+            "function_call",
+            "function_call_output",
+            "function_call",
+            "function_call",
+            "function_call_output",
+            "function_call_output"
+        ]
+    );
+    assert_eq!(input[5]["call_id"], "call_b");
+    assert_eq!(input[5]["output"], "ok:run_commands");
+    assert_eq!(input[6]["call_id"], "call_c");
+}
+
+#[test]
+fn tool_loop_keeps_reasoning_with_encrypted_content_and_reports_tool_errors_to_the_model() {
+    let mock = Mock::start();
+    let dir = TempDir::new();
+    let client = signed_in(&mock, &dir);
+    let item = json!({"type":"reasoning","id":"rs_9","summary":[],"encrypted_content":"ENC"});
+    let call = json!({"type":"function_call","id":"fc_1","call_id":"c1","name":"load_model",
+        "arguments":"{\"library_id\":\"nope\"}"});
+    {
+        let mut s = mock.s();
+        s.sse_script.push_back(vec![ev(
+            json!({"type":"response.completed","response":{"output":[item, call]}}),
+        )]);
+        s.sse = ok_sse(&["Sorry, ", "that id is unknown."]);
+    }
+    let run = client
+        .respond_with_tools(
+            "gpt-a",
+            "",
+            &[ChatMessage::user("load it")],
+            &[],
+            &tool_defs(),
+            4,
+            &mut |_| {},
+            // A failing tool: the error text is the call's output.
+            &mut |_| json!("Error: no library entry \"nope\""),
+            None,
+        )
+        .unwrap();
+    assert_eq!(run.text, "Sorry, that id is unknown.");
+    let s = mock.s();
+    let input = s.responses_bodies[1]["input"].as_array().unwrap();
+    assert_eq!(input[1]["type"], "reasoning");
+    assert_eq!(input[1]["encrypted_content"], "ENC");
+    // Encrypted reasoning goes back exactly as received.
+    assert_eq!(input[1]["id"], "rs_9");
+    assert_eq!(input[3]["output"], "Error: no library entry \"nope\"");
+}
+
+#[test]
+fn tool_loop_stops_at_the_step_limit() {
+    let mock = Mock::start();
+    let dir = TempDir::new();
+    let client = signed_in(&mock, &dir);
+    mock.s().sse = calls_sse(&[("call_x", "get_scene_info", "{}")], true);
+    let mut runs = 0;
+    let e = client
+        .respond_with_tools(
+            "gpt-a",
+            "",
+            &[ChatMessage::user("loop")],
+            &[],
+            &tool_defs(),
+            3,
+            &mut |_| {},
+            &mut |_| {
+                runs += 1;
+                json!("ok")
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::ToolStepLimit(3)), "{e:?}");
+    assert!(e.to_string().contains("3 tool steps"));
+    assert_eq!(runs, 3);
+    assert_eq!(mock.s().responses_bodies.len(), 3);
+}
+
+#[test]
+fn tool_loop_can_be_cancelled_between_calls() {
+    let mock = Mock::start();
+    let dir = TempDir::new();
+    let client = signed_in(&mock, &dir);
+    mock.s().sse = calls_sse(
+        &[
+            ("c1", "get_scene_info", "{}"),
+            ("c2", "get_scene_info", "{}"),
+        ],
+        true,
+    );
+    let cancel = CancelToken::new();
+    let mut runs = 0;
+    let e = client
+        .respond_with_tools(
+            "gpt-a",
+            "",
+            &[ChatMessage::user("go")],
+            &[],
+            &tool_defs(),
+            5,
+            &mut |_| {},
+            &mut |_| {
+                runs += 1;
+                cancel.cancel();
+                json!("ok")
+            },
+            Some(&cancel),
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::Cancelled), "{e:?}");
+    assert_eq!(runs, 1, "the second call must not run after cancel");
+}
+
+#[test]
+fn tools_refused_by_the_server_are_recognised() {
+    let mock = Mock::start();
+    let dir = TempDir::new();
+    let client = signed_in(&mock, &dir);
+    mock.s().responses_error = Some((
+        400,
+        json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"tools"}})
+            .to_string(),
+    ));
+    let e = client
+        .respond_with_tools(
+            "gpt-a",
+            "",
+            &[ChatMessage::user("hi")],
+            &[],
+            &tool_defs(),
+            2,
+            &mut |_| {},
+            &mut |_| json!("ok"),
+            None,
+        )
+        .unwrap_err();
+    assert!(e.tools_unsupported(), "{e:?}");
+}
+
+#[test]
+fn plain_answers_without_tools_need_no_tool_field() {
+    let mock = Mock::start();
+    let dir = TempDir::new();
+    let client = signed_in(&mock, &dir);
+    let run = client
+        .respond_with_tools(
+            "gpt-a",
+            "",
+            &[ChatMessage::user("hi")],
+            &[],
+            &[],
+            2,
+            &mut |_| {},
+            &mut |_| json!("unused"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        (run.steps, run.tool_calls, run.text.as_str()),
+        (1, 0, "Hello, world")
+    );
+    assert!(mock.s().responses_bodies[0].get("tools").is_none());
 }

@@ -45,6 +45,8 @@ pub enum Error {
     Refusal(String),
     #[error("the response was cut short ({0})")]
     Incomplete(String),
+    #[error("the assistant used all {0} tool steps without finishing")]
+    ToolStepLimit(usize),
     #[error("network error talking to OpenAI: {0}")]
     Network(String),
     #[error("unexpected response from OpenAI: {0}")]
@@ -64,6 +66,12 @@ impl Error {
     /// point the user at [`MANAGE_USAGE_URL`]).
     pub fn is_usage_limit(&self) -> bool {
         matches!(self, Error::Api(e) if e.kind() == ApiErrorKind::UsageLimitExceeded)
+    }
+
+    /// True when the server refused the `tools` field of the request.
+    pub fn tools_unsupported(&self) -> bool {
+        matches!(self, Error::Api(e) if e.kind() == ApiErrorKind::UnsupportedCapability
+            && e.param.as_deref().is_some_and(|p| p.starts_with("tool")))
     }
 
     /// True when the user must run the sign-in flow again.

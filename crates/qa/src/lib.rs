@@ -49,6 +49,31 @@ pub fn avatar_desktop_bin() -> Result<PathBuf> {
     )
 }
 
+/// Build workspace binaries (`cargo build -p ...`) and return the path of
+/// the one named `exe` in `target/debug`.
+pub fn build_and_locate(packages: &[&str], exe: &str) -> Result<PathBuf> {
+    let root = workspace_root();
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build").current_dir(&root);
+    for p in packages {
+        cmd.args(["-p", p]);
+    }
+    let status = cmd.status().context("cargo build")?;
+    if !status.success() {
+        bail!("cargo build {packages:?} exited with {:?}", status.code());
+    }
+    let name = if cfg!(windows) {
+        format!("{exe}.exe")
+    } else {
+        exe.to_string()
+    };
+    let path = root.join("target").join("debug").join(name);
+    if !path.is_file() {
+        bail!("{} was not built", path.display());
+    }
+    Ok(path)
+}
+
 /// Spawn the `avatar_desktop` binary with the given args and wait for
 /// exit. CWD is the workspace root so the binary sees `assets/` next to
 /// it like a developer run does.

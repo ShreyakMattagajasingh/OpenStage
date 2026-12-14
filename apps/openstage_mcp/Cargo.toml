@@ -1,0 +1,24 @@
+[package]
+name = "openstage_mcp"
+description = "MCP server (stdio) exposing the OpenStage AI tools to Claude Code, Claude Desktop, Codex and other MCP clients."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "openstage_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openstage_mcp"
+path = "src/main.rs"
+
+[dependencies]
+ai_tools   = { workspace = true }
+control    = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+clap       = { workspace = true }

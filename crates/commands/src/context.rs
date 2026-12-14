@@ -1,6 +1,6 @@
 use crate::parts::{
-    AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartPlacePayload,
-    PartResetPayload,
+    AnimationCreatePartClipPayload, AnimationDeletePartClipPayload, PartMergePayload,
+    PartPlacePayload, PartResetPayload, PartSegmentPayload, PartSetPivotPayload,
 };
 use crate::{
     dry_run::{DryRunReport, PredictedChange},
@@ -102,6 +102,9 @@ pub trait CommandRuntime {
             CommandPayload::MeshSculptRegion(p) => self.validate_mesh_sculpt_region(p),
             CommandPayload::PartPlace(p) => self.validate_part_place(p),
             CommandPayload::PartReset(p) => self.validate_part_reset(p),
+            CommandPayload::PartSegment(p) => self.validate_part_segment(p),
+            CommandPayload::PartSetPivot(p) => self.validate_part_set_pivot(p),
+            CommandPayload::PartMerge(p) => self.validate_part_merge(p),
             CommandPayload::AnimationCreatePartClip(p) => {
                 self.validate_animation_create_part_clip(p, &self.part_clip_ids())
             }
@@ -356,6 +359,48 @@ pub trait CommandRuntime {
     }
     fn part_reset(&mut self, _payload: &PartResetPayload) -> Result<(), CommandError> {
         Ok(())
+    }
+
+    /// Split a part into new animatable parts (`part.segment`).
+    fn validate_part_segment(&self, payload: &PartSegmentPayload) -> ValidationResult {
+        crate::parts::segment_basic_validation(payload)
+    }
+    fn part_segment(&mut self, _payload: &PartSegmentPayload) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// Move a part's rotation pivot.
+    fn validate_part_set_pivot(&self, payload: &PartSetPivotPayload) -> ValidationResult {
+        payload.basic_validation()
+    }
+    fn part_set_pivot(&mut self, _payload: &PartSetPivotPayload) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// Fold a segmented part back into the part it was carved from.
+    fn validate_part_merge(&self, payload: &PartMergePayload) -> ValidationResult {
+        if payload.part.trim().is_empty() {
+            ValidationResult::error("EMPTY_PART", "`part` must name a part")
+        } else {
+            ValidationResult::valid()
+        }
+    }
+    fn part_merge(&mut self, _payload: &PartMergePayload) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    /// Like [`Self::validate_animation_create_part_clip`], for a step of a
+    /// batch whose earlier steps add (`part.segment`) or remove
+    /// (`part.merge`) parts. Runtimes with parts override it; the default
+    /// ignores the changes.
+    fn validate_animation_create_part_clip_after(
+        &self,
+        payload: &AnimationCreatePartClipPayload,
+        existing_ids: &[String],
+        _added_parts: &[String],
+        _removed_parts: &[String],
+    ) -> ValidationResult {
+        self.validate_animation_create_part_clip(payload, existing_ids)
     }
 
     /// Ids of the part clips that exist now.

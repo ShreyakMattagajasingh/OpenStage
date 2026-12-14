@@ -120,15 +120,82 @@ fn output_text(response: &Value) -> (String, Option<String>) {
     (text, refusal)
 }
 
+/// One function call the model asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionCall {
+    /// Echo this in the `function_call_output` item.
+    pub call_id: String,
+    pub name: String,
+    /// The model's arguments, a JSON object as text (not yet parsed).
+    pub arguments: String,
+}
+
+/// What one streamed response contained.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnOutput {
+    /// The text of the answer (empty when the model only called tools).
+    pub text: String,
+    /// Output items to send back with the next request, in order, in the
+    /// stateless (`store: false`) shape: no ids, no reasoning items without
+    /// their encrypted content.
+    pub items: Vec<Value>,
+    pub calls: Vec<FunctionCall>,
+}
+
+fn is_function_call(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("function_call")
+}
+
+/// Drop what a stateless request must not carry: server ids and statuses;
+/// reasoning items are kept only with their encrypted content.
+fn echo_item(item: &Value) -> Option<Value> {
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let mut out = item.clone();
+    let obj = out.as_object_mut()?;
+    match kind {
+        "reasoning" => {
+            obj.get("encrypted_content")
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))?;
+            obj.remove("status");
+        }
+        "function_call" | "message" => {
+            obj.remove("id");
+            obj.remove("status");
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn item_index(v: &Value) -> Option<usize> {
+    v.get("output_index")
+        .and_then(Value::as_u64)
+        .map(|i| i as usize)
+}
+
 /// Consume a Responses stream. `on_delta` receives each text delta as it
 /// arrives. Returns the final text once `response.completed` is seen.
+#[cfg(test)]
 pub(crate) fn consume<R: BufRead>(
     reader: R,
     on_delta: &mut dyn FnMut(&str),
     cancel: Option<&CancelToken>,
 ) -> Result<String, Error> {
+    consume_turn(reader, on_delta, cancel).map(|t| t.text)
+}
+
+/// Like [`consume`], also collecting function calls (arguments may arrive in
+/// many `response.function_call_arguments.delta` events) and the output
+/// items to echo back.
+pub(crate) fn consume_turn<R: BufRead>(
+    reader: R,
+    on_delta: &mut dyn FnMut(&str),
+    cancel: Option<&CancelToken>,
+) -> Result<TurnOutput, Error> {
     let mut sse = Reader::new(reader);
     let mut deltas = String::new();
+    // Items by `output_index`, built up from added / delta / done events.
+    let mut streamed: std::collections::BTreeMap<usize, Value> = Default::default();
     loop {
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(Error::Cancelled);
@@ -167,15 +234,69 @@ pub(crate) fn consume<R: BufRead>(
                     on_delta(d);
                 }
             }
+            "response.output_item.added" | "response.output_item.done" => {
+                if let (Some(i), Some(item)) = (item_index(&v), v.get("item")) {
+                    if kind == "response.output_item.done" || !streamed.contains_key(&i) {
+                        streamed.insert(i, item.clone());
+                    }
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let (Some(i), Some(d)) = (item_index(&v), v.get("delta").and_then(Value::as_str))
+                {
+                    if let Some(item) = streamed.get_mut(&i).filter(|it| is_function_call(it)) {
+                        let mut args = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        args.push_str(d);
+                        item["arguments"] = Value::String(args);
+                    }
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if let (Some(i), Some(a)) =
+                    (item_index(&v), v.get("arguments").and_then(Value::as_str))
+                {
+                    if let Some(item) = streamed.get_mut(&i).filter(|it| is_function_call(it)) {
+                        item["arguments"] = Value::String(a.to_owned());
+                    }
+                }
+            }
             "response.completed" => {
                 let resp = v.get("response").unwrap_or(&Value::Null);
                 let (full, refusal) = output_text(resp);
-                if full.is_empty() && deltas.is_empty() {
+                // The completed response lists every output item; fall back
+                // to what was streamed when a server leaves it out.
+                let items: Vec<Value> = match resp.get("output").and_then(Value::as_array) {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => streamed.into_values().collect(),
+                };
+                let mut calls = Vec::new();
+                for item in items.iter().filter(|it| is_function_call(it)) {
+                    let field = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_owned);
+                    let (Some(name), Some(call_id)) = (field("name"), field("call_id")) else {
+                        return Err(Error::Protocol(
+                            "a function call had no name or call_id".into(),
+                        ));
+                    };
+                    calls.push(FunctionCall {
+                        call_id,
+                        name,
+                        arguments: field("arguments").unwrap_or_default(),
+                    });
+                }
+                if full.is_empty() && deltas.is_empty() && calls.is_empty() {
                     if let Some(r) = refusal {
                         return Err(Error::Refusal(crate::util::truncate(&r, 500)));
                     }
                 }
-                return Ok(if full.is_empty() { deltas } else { full });
+                return Ok(TurnOutput {
+                    text: if full.is_empty() { deltas } else { full },
+                    items: items.iter().filter_map(echo_item).collect(),
+                    calls,
+                });
             }
             "response.failed" => {
                 let err = v
@@ -196,7 +317,7 @@ pub(crate) fn consume<R: BufRead>(
                 return Err(Error::Incomplete(crate::util::truncate(reason, 100)));
             }
             "error" => return Err(Error::Api(ApiError::from_json(None, &v))),
-            _ => {} // created, in_progress, output_item.*, reasoning, etc.
+            _ => {} // created, in_progress, reasoning, content parts, etc.
         }
     }
 }

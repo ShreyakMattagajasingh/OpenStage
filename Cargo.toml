@@ -14,6 +14,9 @@ members = [
     "crates/export",
     "crates/qa",
     "crates/chatgpt",
+    "crates/ai_tools",
+    "crates/control",
+    "apps/openstage_mcp",
 ]
 
 [workspace.package]
@@ -72,6 +75,8 @@ assets      = { path = "crates/assets" }
 ui          = { path = "crates/ui" }
 export      = { path = "crates/export" }
 chatgpt     = { path = "crates/chatgpt" }
+ai_tools    = { path = "crates/ai_tools" }
+control     = { path = "crates/control" }
 
 [profile.dev]
 opt-level = 1            # shaders/wgpu validation are unbearable at 0

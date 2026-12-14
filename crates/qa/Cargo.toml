@@ -22,6 +22,8 @@ serde_json  = { workspace = true }
 gltf        = { workspace = true }
 wgpu        = { workspace = true }
 sysinfo     = { workspace = true }
+ai_tools    = { workspace = true }
+base64      = "0.22"
 
 [lib]
 path = "src/lib.rs"

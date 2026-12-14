@@ -106,6 +106,7 @@ fn draw_section(
                     category_grid(ui, selected);
                     ui.add_space(space::S2);
                     asset_list(ui, status, assets, action);
+                    my_library_group(ui, status, action);
                 },
             );
         }
@@ -122,7 +123,10 @@ fn draw_section(
                 selected.icon(),
                 Some(&badge),
                 true,
-                |ui| asset_list(ui, status, assets, action),
+                |ui| {
+                    asset_list(ui, status, assets, action);
+                    my_library_group(ui, status, action);
+                },
             );
         }
         // The assistant is the right-hand panel in every mode.
@@ -422,6 +426,51 @@ fn asset_list(
         });
 }
 
+/// "My library": models downloaded or imported by the user (or by an AI
+/// client over MCP). Shown under the categories whenever there are any.
+fn my_library_group(
+    ui: &mut egui::Ui,
+    status: &SidePanelStatus,
+    action: &mut Option<SidePanelAction>,
+) {
+    if status.my_library.is_empty() {
+        return;
+    }
+    ui.add_space(space::S2);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icons::FOLDER_OPEN).color(TOKENS.accent));
+        ui.label(
+            RichText::new("My library")
+                .strong()
+                .size(text::SMALL + 1.0)
+                .color(TOKENS.text),
+        );
+        components::pill(ui, &status.my_library.len().to_string(), TOKENS.text_muted);
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("my-library-list")
+        .max_height(4.0 * (size::ROW + 2.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for asset in &status.my_library {
+                let loaded = status.current_mesh_label == asset.display_name;
+                if components::asset_row(
+                    ui,
+                    thumbnail_uri(asset.thumbnail.as_deref()).as_deref(),
+                    category_icon(asset.category),
+                    &asset.display_name,
+                    loaded,
+                )
+                .on_hover_text(format!("Load {} (from your library)", asset.display_name))
+                .clicked()
+                {
+                    *action = Some(SidePanelAction::LoadAsset(asset.id.clone()));
+                }
+            }
+        });
+}
+
 fn draw_equipped(
     ui: &mut egui::Ui,
     status: &SidePanelStatus,
@@ -582,10 +631,27 @@ fn draw_parts(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option<S
             ui.spacing_mut().item_spacing.y = 1.0;
             for part in &status.parts {
                 let selected = status.selected_part.as_deref() == Some(part.name.as_str());
-                let tag = part.moved.then_some(("moved", TOKENS.warning));
+                let tag = if part.moved {
+                    Some(("moved", TOKENS.warning))
+                } else if part.segment {
+                    Some(("split", TOKENS.text_subtle))
+                } else {
+                    None
+                };
+                // The tree: children are indented under the part they ride on.
+                let indent = 12.0 * part.depth.min(6) as f32;
                 let response = ui
-                    .add_enabled_ui(part.movable, |ui| {
-                        components::item_row(ui, icons::CUBE, &part.name, tag, selected)
+                    .horizontal(|ui| {
+                        ui.add_space(indent);
+                        ui.add_enabled_ui(part.movable, |ui| {
+                            let icon = if part.depth > 0 {
+                                icons::ARROW_ELBOW_DOWN_RIGHT
+                            } else {
+                                icons::CUBE
+                            };
+                            components::item_row(ui, icon, &part.name, tag, selected)
+                        })
+                        .inner
                     })
                     .inner;
                 let response = if part.movable {
@@ -614,10 +680,19 @@ fn draw_parts(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option<S
     {
         ui.add_space(space::S2);
         components::card(ui, TOKENS.bg, TOKENS.divider, |ui| {
-            draw_part_editor(ui, part, action);
+            if part.segment {
+                draw_segment_header(ui, part);
+            } else {
+                draw_part_editor(ui, part, action);
+            }
+            ui.add_space(space::S1);
+            draw_pivot_editor(ui, part, action);
         });
     } else {
-        components::hint(ui, "Select a part to move, rotate or scale it.");
+        components::hint(
+            ui,
+            "Select a part to edit it; its vertices light up in the viewport.",
+        );
     }
     if status.parts.iter().any(|p| p.moved) {
         ui.add_space(space::S1);
@@ -628,6 +703,82 @@ fn draw_parts(ui: &mut egui::Ui, status: &SidePanelStatus, action: &mut Option<S
             *action = Some(SidePanelAction::ResetPart(None));
         }
     }
+}
+
+/// A segmented part: name, parent, size (it moves only through clips).
+fn draw_segment_header(ui: &mut egui::Ui, part: &crate::layout::PartRow) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(&part.name)
+                .size(text::BODY)
+                .strong()
+                .color(TOKENS.text),
+        )
+        .truncate(),
+    );
+    ui.label(
+        RichText::new(format!(
+            "rides on {} · {} vertices · {:.2} × {:.2} × {:.2}",
+            part.parent.as_deref().unwrap_or("nothing"),
+            part.vertex_count,
+            part.size[0],
+            part.size[1],
+            part.size[2]
+        ))
+        .size(text::SMALL)
+        .color(TOKENS.text_subtle),
+    );
+}
+
+/// The point the part rotates about (its hinge), editable; segmented parts
+/// can also be merged back.
+fn draw_pivot_editor(
+    ui: &mut egui::Ui,
+    part: &crate::layout::PartRow,
+    action: &mut Option<SidePanelAction>,
+) {
+    let id = egui::Id::new(("part-pivot", part.name.as_str()));
+    // (draft, value the draft started from)
+    let mut draft: ([f32; 3], [f32; 3]) = ui
+        .memory(|m| m.data.get_temp(id))
+        .unwrap_or((part.pivot, part.pivot));
+    if draft.1 != part.pivot {
+        draft = (part.pivot, part.pivot);
+    }
+    components::vec3_row(
+        ui,
+        "Pivot",
+        &mut draft.0,
+        0.005,
+        2,
+        -10_000.0..=10_000.0,
+        [true; 3],
+    );
+    let changed = draft.0 != part.pivot;
+    ui.columns(2, |cols| {
+        if cols[0]
+            .add_enabled_ui(changed, |ui| {
+                components::primary_button_wide(ui, "", "Set pivot")
+            })
+            .inner
+            .on_hover_text("The point this part rotates about (a hinge or joint)")
+            .clicked()
+        {
+            *action = Some(SidePanelAction::SetPartPivot {
+                part: part.name.clone(),
+                pivot: draft.0,
+            });
+        }
+        if part.segment
+            && cols[1]
+                .add(egui::Button::new("Merge back").min_size(egui::vec2(0.0, size::CONTROL)))
+                .on_hover_text("Fold this part (and parts riding on it) back into its source")
+                .clicked()
+        {
+            *action = Some(SidePanelAction::MergePart(part.name.clone()));
+        }
+    });
+    ui.memory_mut(|m| m.data.insert_temp(id, draft));
 }
 
 fn draw_part_editor(

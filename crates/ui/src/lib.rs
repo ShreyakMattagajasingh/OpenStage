@@ -34,10 +34,9 @@ pub use inspector::{
     InspectorObjectRow, InspectorSkeleton, InspectorStatus,
 };
 pub use layout::{
-    asset_categories_for, AiProposalCommandRow, AssetSearchDisplayRow, EditorCategory,
-    EquippedSlotRow, PartClipRow, PartRow, SavedCharacterRow, ScriptRunStepRow, SidePanelAction,
-    SidePanelStatus, INSPECTOR_PANEL_WIDTH, MODE_BAR_HEIGHT, RESERVED_PANEL_WIDTH,
-    SIDE_PANEL_WIDTH,
+    asset_categories_for, AssetSearchDisplayRow, EditorCategory, EquippedSlotRow, PartClipRow,
+    PartRow, SavedCharacterRow, ScriptRunStepRow, SidePanelAction, SidePanelStatus,
+    INSPECTOR_PANEL_WIDTH, MODE_BAR_HEIGHT, RESERVED_PANEL_WIDTH, SIDE_PANEL_WIDTH,
 };
 pub use left_panel::draw_side_panel;
 pub use modes::{mode_layout, EditorMode, LeftSection, ModeLayout};

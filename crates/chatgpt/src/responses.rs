@@ -99,9 +99,15 @@ pub(crate) fn build_body(
     history: &[ChatMessage],
     images_png: &[Vec<u8>],
 ) -> Result<Value, Error> {
-    if model.trim().is_empty() {
-        return Err(Error::InvalidRequest("no model selected".into()));
-    }
+    let input = history_input(history, images_png)?;
+    body_from_input(model, instructions, input, &[])
+}
+
+/// The conversation as Responses `input` messages.
+pub(crate) fn history_input(
+    history: &[ChatMessage],
+    images_png: &[Vec<u8>],
+) -> Result<Vec<Value>, Error> {
     let last = history
         .last()
         .ok_or_else(|| Error::InvalidRequest("the conversation is empty".into()))?;
@@ -119,7 +125,7 @@ pub(crate) fn build_body(
         }
     }
     let n = history.len();
-    let input: Vec<Value> = history
+    Ok(history
         .iter()
         .enumerate()
         .map(|(i, m)| match m.role {
@@ -142,7 +148,20 @@ pub(crate) fn build_body(
                 json!({ "type": "message", "role": "user", "content": content })
             }
         })
-        .collect();
+        .collect())
+}
+
+/// A request body from ready-made `input` items. `tools` (function tools as
+/// in `ai_tools::openai_tools()`) are sent only when non-empty.
+pub(crate) fn body_from_input(
+    model: &str,
+    instructions: &str,
+    input: Vec<Value>,
+    tools: &[Value],
+) -> Result<Value, Error> {
+    if model.trim().is_empty() {
+        return Err(Error::InvalidRequest("no model selected".into()));
+    }
     let mut body = json!({
         "model": model,
         "input": input,
@@ -151,6 +170,9 @@ pub(crate) fn build_body(
     });
     if !instructions.trim().is_empty() {
         body["instructions"] = Value::String(instructions.to_owned());
+    }
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
     }
     Ok(body)
 }

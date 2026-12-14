@@ -1,6 +1,89 @@
 # Avatar Studio Handover / Progress Check
 
-Last updated: 2026-12-13
+Last updated: 2026-12-14
+
+## MCP server, shared AI tools, per-model chat (2026-12-14, latest)
+
+One tool list (`crates/ai_tools`) now drives Claude Code / Claude Desktop /
+Codex (through `apps/openstage_mcp` -> `crates/control` -> the running app) and
+the in-app assistant. Details and registration commands: `docs/mcp.md`.
+
+- App: `app_tools.rs` implements `ai_tools::ToolHost` (scene info, parts,
+  `render_views` incl. region/parts overlays, `list_commands` with exact
+  schemas, `run_commands` dry-run + all-or-nothing, load/list library, clips,
+  export, save, undo). Control server starts with the editor unless
+  `OPENSTAGE_CONTROL=0`. Catalog = built-in + `<user_data>/library`; the Library
+  panel has a **My library** group and notices models added while it runs.
+- Assistant: `chatgpt::ChatGpt::respond_with_tools` (Responses function tools,
+  SSE `function_call` parsing, step limit 24, cancel); turn on a worker thread,
+  state tools on the UI thread; edits shown in the chat with Undo. The JSON
+  proposal path (`ai_proposal.rs`, proposal card, Apply/Dry-run buttons,
+  `latest_ai_proposal.json`) is removed; mesh generation stays (one-shot).
+  Unverified against the live service: that a ChatGPT sign-in accepts `tools`
+  and image `function_call_output` parts (no sign-in was possible here).
+- Chat is per model (`ai_chat.rs`): header names the model, history saved as
+  text in `user_data/chats`, carried in project files (`aiChat`).
+- Tests: chatgpt tool-loop tests (mock SSE), app tests for the tools and chat
+  switching, qa `mcp_end_to_end.rs` (real MCP binary + real app + local mock
+  download server), qa `ai_tools_capture.rs` (replaces `ai_proposal.rs`).
+
+## Segmentation into animatable parts (2026-12-14)
+
+A one-mesh model (the duck) can be split into parts that animate on their own.
+
+- **Commands** (`crates/commands/src/parts.rs`, all undoable, dry-runnable,
+  saved): `part.segment {part, blendWidth?, into: [{name, select, pivot?,
+  parent?, blendWidth?}]}` (the payload is `animation::SegmentRequest`),
+  `part.set_pivot {part, pivot}`, `part.merge {part}`. Selections are
+  `include` (any) / `require` (all) / `exclude` (none) lists of `region`
+  (candidate region id, role or colour), `box`, `sphere`, `halfSpace`,
+  `component {index|near}`, `nearest {point, others}`. Later parts win
+  shared vertices; parent defaults to the split part (`null` = none).
+  `BatchContext` tracks parts earlier steps add/remove, so one proposal can
+  segment and then animate the new parts.
+- **Rig** (`crates/animation/src/segment.rs`, pure): rig parts = mesh parts
+  then segments, palette slot = index + 1 (max 63). `PartRig` (in
+  `EditableMesh.rig`) holds segments, pivots, per-vertex labels and up to 4
+  weights. Weights: welded (same-position) vertices share label and weights;
+  near a seam they fade over each part's blend width measured along the
+  surface (geodesic), so separate shells don't blend.
+- **Sampling** (`part_clip.rs`): `PartPivot` has `parent`; matrices chain
+  parent motion; rotate/spin tracks take an optional `pivot`. Mesh parts
+  without a pivot still turn about their bbox centre (old clips unchanged).
+- **Export** (`export_glb_with_rig`): segmented mesh parts become skinned
+  meshes: generated joint nodes (at pivots, parented like the parts, extras
+  `openstage`), inverse bind matrices, JOINTS_0/WEIGHTS_0; clips animate the
+  joints (`extras.openstage.looping`). Re-exporting such a file reuses its
+  joints and replaces its clips. Unsegmented models keep node animation.
+- **Loading** (`renderer/src/gltf_rig.rs`): a skin that is not
+  `avatar_skeleton_v1` loads as a static model whose joints become rig parts
+  (bind pose baked), and joint/node animations become part clips (the first
+  one plays). `ParsedGlb` gained `rig` and `part_clips`. Only one generic
+  skin per file. `--open-glb PATH` loads a GLB at startup.
+- **AI** (`apps/avatar_desktop/src/segment_analysis.rs`): `analyze` (colour
+  regions connected on the surface, components, extremities), `region_map`,
+  `prompt_text`, `region_colors` / `part_colors` + `render_overlay` (CPU
+  renderer `renderer::overlay`, labelled, non-overlapping), `SEGMENT_SCHEMA`,
+  `SET_PIVOT_SCHEMA`, `MERGE_SCHEMA`, `SEGMENT_GUIDE`. The prompt adds a PART
+  SEGMENTATION section; the part table shows pivots and parents; two region
+  overlays (and a parts overlay once split) are attached after the four plain
+  views. The three commands auto-apply.
+- **UI**: Parts list is a tree (indent = parent), segments tagged "split";
+  pivot editor (Set pivot) for every part, "Merge back" for segments; the
+  selected part's vertices glow in the viewport (brighter = more weight).
+- **Projects**: `partRig` (segments, pivots, sparse skin) when changed.
+- **Tests**: animation (selectors, weights, merge, parents/pivots), commands
+  (payloads, batch dry-run), export (`segmented_export.rs`: duck round trip
+  through the gltf crate and loader), app (`app_parts.rs`: duck split, undo,
+  quack moves only beak/head without tearing, AI reply text through the real
+  proposal path, project round trip, export → load → play), qa
+  `duck_segment.rs` (real app: split, quack, save, reopen, export, `--open-glb`,
+  render checks). `--capture-views` also writes side-view frames and
+  `views.txt`.
+- **Limits**: region roles come from the Stage 37 heuristic (the duck's
+  orange wing patches are called FOOT); opening a closed beak stretches the
+  mouth crease (bounded, no tearing); a model with two segmented meshes
+  exports two skins, which the loader can't read back yet.
 
 ## UI redesign: top bar, assistant side panel, fixed icons (2026-12-13)
 

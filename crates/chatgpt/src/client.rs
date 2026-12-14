@@ -9,10 +9,14 @@ use crate::http::{Http, StreamReply};
 use crate::jwt::{self, Expect, IdClaims, Jwks, JwtError};
 use crate::listener::{respond_page, Loopback};
 use crate::oauth::{self, Attempt, TokenOutcome, TokenResponse};
-use crate::responses::{build_body, parse_models, ChatMessage, Model};
+use crate::responses::{
+    body_from_input, build_body, history_input, parse_models, ChatMessage, Model,
+};
+use crate::sse::{FunctionCall, TurnOutput};
 use crate::store::{AccountRecord, Record, Store, Tokens, PROTECTED_AT_REST};
 use crate::util::now_unix;
 use crate::{sse, ApiError, CancelToken, Config, Error, DYNAMIC_CLIENT_ID, PLAN_USAGE_SCOPE};
+use serde_json::{json, Value};
 
 /// The signed-in ChatGPT account, as shown in the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +38,17 @@ pub struct SignOutReport {
     /// locally). Tell the user they can disconnect the app in ChatGPT
     /// settings.
     pub remote_revoked: bool,
+}
+
+/// The result of [`ChatGpt::respond_with_tools`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRun {
+    /// What the assistant said, step by step, joined by blank lines.
+    pub text: String,
+    /// Requests made.
+    pub steps: usize,
+    /// Function calls run.
+    pub tool_calls: usize,
 }
 
 /// Blocking Sign in with ChatGPT client. `Send + Sync`; share with `Arc`.
@@ -477,6 +492,16 @@ impl ChatGpt {
         cancel: Option<&CancelToken>,
     ) -> Result<String, Error> {
         let body = build_body(model, instructions, history, images_png)?;
+        self.post_turn(&body, on_delta, cancel).map(|t| t.text)
+    }
+
+    /// POST one request body, parse the stream (text, function calls).
+    fn post_turn(
+        &self,
+        body: &Value,
+        on_delta: &mut dyn FnMut(&str),
+        cancel: Option<&CancelToken>,
+    ) -> Result<TurnOutput, Error> {
         self.require_plan_usage()?;
         let url = self.api_url("responses");
         let mut rejected = None;
@@ -485,9 +510,9 @@ impl ChatGpt {
                 return Err(Error::Cancelled);
             }
             let token = self.access_token(rejected.as_deref())?;
-            match self.http.post_json_stream(&url, &token, &body)? {
+            match self.http.post_json_stream(&url, &token, body)? {
                 StreamReply::Ok(reader) => {
-                    return sse::consume(BufReader::new(reader), on_delta, cancel)
+                    return sse::consume_turn(BufReader::new(reader), on_delta, cancel)
                 }
                 StreamReply::Status(r) if r.status == 401 && attempt == 0 => rejected = Some(token),
                 StreamReply::Status(r) => {
@@ -496,6 +521,60 @@ impl ChatGpt {
             }
         }
         unreachable!("loop returns on the second attempt")
+    }
+
+    /// A conversation with function tools: send the history and `tools`
+    /// (`ai_tools::openai_tools()`), and while the model answers with
+    /// `function_call` items run each through `exec` (its return value is the
+    /// call's `output`: a string, or an array of `input_text` / `input_image`
+    /// parts), send the calls and their outputs back, and repeat until the
+    /// model answers without calling anything. At most `max_steps` requests
+    /// are made; `cancel` is checked between events and between calls. Text
+    /// of every step is streamed to `on_delta` and returned joined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn respond_with_tools(
+        &self,
+        model: &str,
+        instructions: &str,
+        history: &[ChatMessage],
+        images_png: &[Vec<u8>],
+        tools: &[Value],
+        max_steps: usize,
+        on_delta: &mut dyn FnMut(&str),
+        exec: &mut dyn FnMut(&FunctionCall) -> Value,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ToolRun, Error> {
+        let mut input = history_input(history, images_png)?;
+        let mut texts: Vec<String> = Vec::new();
+        let mut tool_calls = 0;
+        for step in 1..=max_steps.max(1) {
+            let body = body_from_input(model, instructions, input.clone(), tools)?;
+            let turn = self.post_turn(&body, on_delta, cancel)?;
+            if !turn.text.trim().is_empty() {
+                texts.push(turn.text.clone());
+            }
+            if turn.calls.is_empty() {
+                return Ok(ToolRun {
+                    text: texts.join("\n\n"),
+                    steps: step,
+                    tool_calls,
+                });
+            }
+            input.extend(turn.items);
+            for call in &turn.calls {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(Error::Cancelled);
+                }
+                tool_calls += 1;
+                let output = exec(call);
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": output,
+                }));
+            }
+        }
+        Err(Error::ToolStepLimit(max_steps.max(1)))
     }
 }
 

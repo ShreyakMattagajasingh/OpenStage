@@ -8,8 +8,12 @@
 //!
 //! Conventions:
 //! * Model space is the loader's baked space: +Y up.
-//! * Rotations and spins pivot about the part's bounding-box centre (or the
-//!   model's centre for whole-model tracks).
+//! * Rotations and spins pivot about the part's pivot ([`PartPivot::center`]:
+//!   the bounding-box centre unless the part has an explicit pivot, e.g. a
+//!   hinge set by `part.segment` / `part.set_pivot`), or the model's centre
+//!   for whole-model tracks. A track may override it with its own `pivot`.
+//! * A part with a parent moves with it: its matrix is the parent's matrix
+//!   times its own motion, so a beak follows the head that carries it.
 //! * `eulerDegrees = [x, y, z]` is applied as `Ry * Rx * Rz` (yaw about Y,
 //!   then pitch about X, then roll about Z) and interpolates linearly in
 //!   degrees, so `0 → 720` is two full turns.
@@ -48,6 +52,9 @@ pub enum PartTrack {
         part: Option<String>,
         axis: [f32; 3],
         revolutions_per_second: f32,
+        /// Model-space point to spin about instead of the part's pivot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pivot: Option<[f32; 3]>,
     },
     /// Keyed offset (model-space units).
     Translate {
@@ -60,6 +67,9 @@ pub enum PartTrack {
         #[serde(default)]
         part: Option<String>,
         keys: Vec<EulerKey>,
+        /// Model-space point to rotate about instead of the part's pivot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pivot: Option<[f32; 3]>,
     },
 }
 
@@ -70,6 +80,16 @@ impl PartTrack {
             PartTrack::Spin { part, .. }
             | PartTrack::Translate { part, .. }
             | PartTrack::Rotate { part, .. } => part.as_deref(),
+        }
+    }
+
+    /// The track's own pivot override, if any.
+    pub fn pivot(&self) -> Option<Vec3> {
+        match self {
+            PartTrack::Spin { pivot, .. } | PartTrack::Rotate { pivot, .. } => {
+                pivot.map(Vec3::from)
+            }
+            PartTrack::Translate { .. } => None,
         }
     }
 }
@@ -88,12 +108,26 @@ pub struct EulerKey {
     pub euler_degrees: [f32; 3],
 }
 
-/// A part's name and rotation pivot, in the order the sampled matrices are
-/// returned.
+/// A part's name, rotation pivot and parent, in the order the sampled
+/// matrices are returned.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PartPivot<'a> {
     pub name: &'a str,
+    /// Model-space point the part's rotations and spins turn about.
     pub center: Vec3,
+    /// Index (into the same slice) of the part this one rides on.
+    pub parent: Option<usize>,
+}
+
+impl<'a> PartPivot<'a> {
+    /// A part without a parent.
+    pub const fn new(name: &'a str, center: Vec3) -> Self {
+        Self {
+            name,
+            center,
+            parent: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -145,8 +179,12 @@ impl PartClip {
                 PartTrack::Spin {
                     axis,
                     revolutions_per_second,
+                    pivot,
                     ..
                 } => {
+                    if !pivot.iter().flatten().all(|v| v.is_finite()) {
+                        return Err(not_finite("pivot"));
+                    }
                     if !axis.iter().all(|v| v.is_finite()) {
                         return Err(not_finite("axis"));
                     }
@@ -163,7 +201,10 @@ impl PartClip {
                         return Err(not_finite("offset"));
                     }
                 }
-                PartTrack::Rotate { keys, .. } => {
+                PartTrack::Rotate { keys, pivot, .. } => {
+                    if !pivot.iter().flatten().all(|v| v.is_finite()) {
+                        return Err(not_finite("pivot"));
+                    }
                     check_times(track_index, keys.iter().map(|k| k.time))?;
                     if !keys
                         .iter()
@@ -213,31 +254,42 @@ fn check_times(track: usize, times: impl Iterator<Item = f32>) -> Result<(), Par
     Ok(())
 }
 
-/// Accumulated motion of one target (a part or the whole model).
+/// Accumulated motion of one target (a part or the whole model):
+/// `translate(offset) * turn`, where `turn` is the product of each rotating
+/// track's `T(pivot) * R * T(-pivot)` (later tracks on the left).
 #[derive(Clone, Copy)]
 struct Motion {
     offset: Vec3,
-    rotation: Quat,
+    turn: Mat4,
 }
 
 impl Motion {
     const NONE: Self = Self {
         offset: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
+        turn: Mat4::IDENTITY,
     };
 
-    /// `translate(offset) * rotate-about(pivot)`.
-    fn matrix(&self, pivot: Vec3) -> Mat4 {
-        Mat4::from_translation(self.offset + pivot)
-            * Mat4::from_quat(self.rotation)
-            * Mat4::from_translation(-pivot)
+    fn add(&mut self, offset: Vec3, rotation: Quat, pivot: Vec3) {
+        self.offset += offset;
+        if rotation != Quat::IDENTITY {
+            self.turn = Mat4::from_translation(pivot)
+                * Mat4::from_quat(rotation)
+                * Mat4::from_translation(-pivot)
+                * self.turn;
+        }
+    }
+
+    fn matrix(&self) -> Mat4 {
+        Mat4::from_translation(self.offset) * self.turn
     }
 }
 
 /// One model-space matrix per entry of `parts` at playback `time`. Each matrix
-/// is `whole_model_motion * part_motion`, both pivoting about their centres.
-/// Tracks naming unknown parts are ignored (call [`PartClip::validate`]
-/// first to reject them).
+/// is `whole_model_motion * parent_matrix * part_motion`: a part turns about
+/// its pivot, then rides along with its parent (recursively), then the whole
+/// model's motion is applied on top. Tracks naming unknown parts are ignored
+/// (call [`PartClip::validate`] first to reject them); parent indices that
+/// are out of range or form a cycle are treated as "no parent".
 pub fn sample_part_clip(
     clip: &PartClip,
     time: f32,
@@ -249,25 +301,56 @@ pub fn sample_part_clip(
     let mut per_part = vec![Motion::NONE; parts.len()];
     for track in &clip.tracks {
         let (offset, rotation) = track_motion(track, t);
-        let targets: Vec<&mut Motion> = match track.part() {
-            None => vec![&mut model],
-            Some(name) => parts
-                .iter()
-                .zip(per_part.iter_mut())
-                .filter(|(p, _)| p.name == name)
-                .map(|(_, m)| m)
-                .collect(),
-        };
-        for motion in targets {
-            motion.offset += offset;
-            motion.rotation = (rotation * motion.rotation).normalize();
+        match track.part() {
+            None => model.add(offset, rotation, track.pivot().unwrap_or(model_center)),
+            Some(name) => {
+                for (part, motion) in parts.iter().zip(per_part.iter_mut()) {
+                    if part.name == name {
+                        motion.add(offset, rotation, track.pivot().unwrap_or(part.center));
+                    }
+                }
+            }
         }
     }
-    let model_matrix = model.matrix(model_center);
-    parts
-        .iter()
-        .zip(per_part)
-        .map(|(part, motion)| model_matrix * motion.matrix(part.center))
+    let local: Vec<Mat4> = per_part.iter().map(Motion::matrix).collect();
+    let chained = chain_parents(parts, &local);
+    let model_matrix = model.matrix();
+    chained.into_iter().map(|m| model_matrix * m).collect()
+}
+
+/// `world[i] = world[parent(i)] * local[i]`, ignoring bad or cyclic parents.
+pub fn chain_parents(parts: &[PartPivot<'_>], local: &[Mat4]) -> Vec<Mat4> {
+    let n = parts.len().min(local.len());
+    let mut world: Vec<Option<Mat4>> = vec![None; n];
+    for start in 0..n {
+        // Walk up to the first resolved ancestor (or the root), then resolve
+        // the path back down.
+        let mut path = vec![start];
+        let mut cursor = start;
+        while world[cursor].is_none() {
+            match parts[cursor].parent.filter(|&p| p < n && p != cursor) {
+                Some(p) if world[p].is_none() && !path.contains(&p) => {
+                    path.push(p);
+                    cursor = p;
+                }
+                _ => break,
+            }
+        }
+        while let Some(i) = path.pop() {
+            if world[i].is_some() {
+                continue;
+            }
+            let base = parts[i]
+                .parent
+                .filter(|&p| p < n && p != i)
+                .and_then(|p| world[p])
+                .unwrap_or(Mat4::IDENTITY);
+            world[i] = Some(base * local[i]);
+        }
+    }
+    world
+        .into_iter()
+        .map(|m| m.unwrap_or(Mat4::IDENTITY))
         .collect()
 }
 
@@ -352,10 +435,12 @@ mod tests {
         PartPivot {
             name: "body",
             center: Vec3::ZERO,
+            parent: None,
         },
         PartPivot {
             name: "rotor",
             center: Vec3::new(0.0, 3.0, 0.0),
+            parent: None,
         },
     ];
     const NAMES: [&str; 2] = ["body", "rotor"];
@@ -411,6 +496,7 @@ mod tests {
             part: Some("rotor".into()),
             axis: [0.0, 1.0, 0.0],
             revolutions_per_second: 0.25,
+            pivot: None,
         }]);
         // A quarter turn after 1 s.
         let m = sample_part_clip(&c, 1.0, &PARTS, Vec3::ZERO);
@@ -487,6 +573,7 @@ mod tests {
                     euler_degrees: [0.0, 180.0, 0.0],
                 },
             ],
+            pivot: None,
         }]);
         let m = sample_part_clip(&c, 1.0, &PARTS, Vec3::ZERO);
         let p = m[1].transform_point3(Vec3::new(1.0, 3.0, 0.0));
@@ -504,6 +591,7 @@ mod tests {
                 part: Some("rotor".into()),
                 axis: [0.0, 1.0, 0.0],
                 revolutions_per_second: 0.25,
+                pivot: None,
             },
             PartTrack::Translate {
                 part: None,
@@ -518,6 +606,7 @@ mod tests {
                     time: 0.0,
                     euler_degrees: [0.0, 90.0, 0.0],
                 }],
+                pivot: None,
             },
         ]);
         let model_center = Vec3::new(0.0, 1.0, 0.0);
@@ -538,6 +627,7 @@ mod tests {
             part: Some(part.into()),
             axis,
             revolutions_per_second: rps,
+            pivot: None,
         };
         let mut c = clip(vec![]);
         c.duration_seconds = 0.0;
@@ -587,6 +677,7 @@ mod tests {
                 time: 0.0,
                 euler_degrees: [f32::NAN, 0.0, 0.0],
             }],
+            pivot: None,
         }]);
         assert!(matches!(
             c.validate(&NAMES),
@@ -595,6 +686,129 @@ mod tests {
         let mut c = clip(vec![]);
         c.id = " ".into();
         assert_eq!(c.validate(&NAMES), Err(PartClipError::EmptyId));
+    }
+
+    /// head (pivot at the neck) carries a lower beak hinged at its base.
+    fn head_and_beak() -> [PartPivot<'static>; 3] {
+        [
+            PartPivot::new("body", Vec3::ZERO),
+            PartPivot {
+                name: "head",
+                center: Vec3::new(0.0, 1.0, 0.0),
+                parent: Some(0),
+            },
+            PartPivot {
+                name: "lower_beak",
+                center: Vec3::new(0.0, 1.5, 0.5),
+                parent: Some(1),
+            },
+        ]
+    }
+
+    fn rotate_x(part: &str, degrees: f32, pivot: Option<[f32; 3]>) -> PartTrack {
+        PartTrack::Rotate {
+            part: Some(part.into()),
+            keys: vec![EulerKey {
+                time: 0.0,
+                euler_degrees: [degrees, 0.0, 0.0],
+            }],
+            pivot,
+        }
+    }
+
+    #[test]
+    fn child_parts_follow_their_parent_and_turn_about_their_hinge() {
+        let parts = head_and_beak();
+        // Open the beak 30° about its hinge; nod the head 90° about the neck.
+        let c = clip(vec![rotate_x("lower_beak", 30.0, None)]);
+        let m = sample_part_clip(&c, 0.0, &parts, Vec3::ZERO);
+        // The hinge stays put, the tip (1 unit in front of it) swings down.
+        assert!(close(
+            m[2].transform_point3(parts[2].center),
+            parts[2].center
+        ));
+        let tip = m[2].transform_point3(Vec3::new(0.0, 1.5, 1.5));
+        let a = 30f32.to_radians();
+        assert!(
+            close(tip, Vec3::new(0.0, 1.5 - a.sin(), 0.5 + a.cos())),
+            "{tip}"
+        );
+        assert!(m[1].abs_diff_eq(Mat4::IDENTITY, 1e-6), "head untouched");
+
+        let c = clip(vec![rotate_x("head", 90.0, None)]);
+        let m = sample_part_clip(&c, 0.0, &parts, Vec3::ZERO);
+        // The beak's hinge (0.5 above / 0.5 in front of the neck) is carried
+        // round with the head: +90° about X takes +Y to +Z and +Z to -Y, so
+        // the offset (0, 0.5, 0.5) from the neck becomes (0, -0.5, 0.5).
+        let hinge = m[2].transform_point3(parts[2].center);
+        assert!(close(hinge, Vec3::new(0.0, 0.5, 0.5)), "{hinge}");
+        assert!(m[2].abs_diff_eq(m[1], 1e-6));
+        assert!(m[0].abs_diff_eq(Mat4::IDENTITY, 1e-6), "body untouched");
+
+        // Both at once compose: head motion then the beak's own turn.
+        let c = clip(vec![
+            rotate_x("head", 90.0, None),
+            rotate_x("lower_beak", 30.0, None),
+        ]);
+        let both = sample_part_clip(&c, 0.0, &parts, Vec3::ZERO);
+        let beak_only = sample_part_clip(
+            &clip(vec![rotate_x("lower_beak", 30.0, None)]),
+            0.0,
+            &parts,
+            Vec3::ZERO,
+        );
+        assert!(both[2].abs_diff_eq(m[1] * beak_only[2], 1e-5));
+    }
+
+    #[test]
+    fn a_track_pivot_overrides_the_part_pivot() {
+        let c = clip(vec![rotate_x("rotor", 180.0, Some([0.0, 0.0, 0.0]))]);
+        let m = sample_part_clip(&c, 0.0, &PARTS, Vec3::ZERO);
+        // About the origin, not the rotor centre (0, 3, 0): it flips below.
+        let p = m[1].transform_point3(PARTS[1].center);
+        assert!(close(p, Vec3::new(0.0, -3.0, 0.0)), "{p}");
+        let back = serde_json::to_value(&c.tracks[0]).unwrap();
+        assert_eq!(back["pivot"], json!([0.0, 0.0, 0.0]));
+        // Without one, the key is absent (old clips serialise unchanged).
+        let old = serde_json::to_value(rotate_x("rotor", 1.0, None)).unwrap();
+        assert!(old.get("pivot").is_none());
+        let mut bad = clip(vec![rotate_x("rotor", 1.0, Some([f32::NAN, 0.0, 0.0]))]);
+        assert!(matches!(
+            bad.validate(&NAMES),
+            Err(PartClipError::NotFinite { track: 0, .. })
+        ));
+        bad.tracks = vec![PartTrack::Spin {
+            part: None,
+            axis: [0.0, 1.0, 0.0],
+            revolutions_per_second: 1.0,
+            pivot: Some([0.0, f32::INFINITY, 0.0]),
+        }];
+        assert!(bad.validate(&NAMES).is_err());
+    }
+
+    #[test]
+    fn cyclic_or_dangling_parents_do_not_hang() {
+        let parts = [
+            PartPivot {
+                name: "a",
+                center: Vec3::ZERO,
+                parent: Some(1),
+            },
+            PartPivot {
+                name: "b",
+                center: Vec3::ZERO,
+                parent: Some(0),
+            },
+            PartPivot {
+                name: "c",
+                center: Vec3::ZERO,
+                parent: Some(99),
+            },
+        ];
+        let local = [Mat4::from_translation(Vec3::X); 3];
+        let world = chain_parents(&parts, &local);
+        assert_eq!(world.len(), 3);
+        assert!(world[2].abs_diff_eq(local[2], 1e-6));
     }
 
     #[test]

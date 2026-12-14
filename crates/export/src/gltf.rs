@@ -14,6 +14,13 @@
 //!   `animation::sample_part_clip`), become glTF translation / rotation /
 //!   scale channels on the parts' mesh nodes. The new keyframe data is
 //!   appended to the binary chunk.
+//! * Segmented models ([`export_glb_with_rig`]): mesh parts that were split
+//!   into several animatable parts become skinned meshes. One joint node is
+//!   generated per part (placed at its pivot, parented like the parts),
+//!   with inverse bind matrices, and the primitives get `JOINTS_0` /
+//!   `WEIGHTS_0`. Clips animate those joints. Everything else in the file
+//!   (materials, other nodes, earlier animations) is kept; re-exporting a
+//!   file this exporter rigged reuses its joints and replaces its clips.
 
 use std::collections::{HashMap, HashSet};
 
@@ -51,8 +58,12 @@ pub struct PartAnimation {
     pub times: Vec<f32>,
     /// `part_matrices[sample][part]`: the model-space motion of each part (in
     /// the order of the `parts` slice passed to [`export_glb`]) at
-    /// `times[sample]`. Identity = at rest.
+    /// `times[sample]`. Identity = at rest. With a rig
+    /// ([`export_glb_with_rig`]) there is one matrix per rig part instead.
     pub part_matrices: Vec<Vec<Mat4>>,
+    /// Written to the animation's `extras.openstage.looping` so the app
+    /// can loop it again after loading.
+    pub looping: bool,
 }
 
 /// Return a copy of `source` with edited geometry and extra animations.
@@ -70,6 +81,20 @@ pub fn export_glb(
     positions: &[[f32; 3]],
     normals: Option<&[[f32; 3]]>,
     animations: &[PartAnimation],
+) -> Result<Vec<u8>> {
+    export_glb_with_rig(source, parts, positions, normals, animations, None)
+}
+
+/// Like [`export_glb`], for a model with segmented parts: `rig` says which
+/// mesh parts become skinned and how; `animations` then carry one matrix
+/// per rig part (`rig.parts`), mesh parts first.
+pub fn export_glb_with_rig(
+    source: &[u8],
+    parts: &[ModelPart],
+    positions: &[[f32; 3]],
+    normals: Option<&[[f32; 3]]>,
+    animations: &[PartAnimation],
+    rig: Option<&RigExport>,
 ) -> Result<Vec<u8>> {
     let (mut json, bin) = split_glb(source)?;
     if json["buffers"][0].get("uri").is_some() {
@@ -114,8 +139,68 @@ pub fn export_glb(
         }
     }
 
+    let rig = rig.filter(|r| !r.skinned_mesh_parts.is_empty());
+    let joint_locals = match rig {
+        Some(rig) => {
+            let built = write_rig(&mut json, &mut patched, parts, rig)?;
+            remove_replaced_animations(&mut json, &built.replaced_joints);
+            joint_locals(&json, rig, &built, animations)?
+        }
+        None => Vec::new(),
+    };
     if !animations.is_empty() {
-        write_animations(&mut json, &mut patched, parts, animations)?;
+        // Skinned mesh nodes follow their joints, not node animation.
+        let skinned: HashSet<usize> = rig
+            .map(|r| r.skinned_mesh_parts.iter().copied().collect())
+            .unwrap_or_default();
+        let node_view: Vec<PartAnimation> = if rig.is_none() {
+            animations.to_vec()
+        } else {
+            animations
+                .iter()
+                .map(|a| PartAnimation {
+                    part_matrices: a
+                        .part_matrices
+                        .iter()
+                        .map(|m| {
+                            (0..parts.len())
+                                .map(|i| {
+                                    if skinned.contains(&i) {
+                                        Mat4::IDENTITY
+                                    } else {
+                                        m.get(i).copied().unwrap_or(Mat4::IDENTITY)
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                    ..a.clone()
+                })
+                .collect()
+        };
+        if let Some(rig) = rig {
+            for (clip, a) in animations.iter().enumerate() {
+                for (sample, m) in a.part_matrices.iter().enumerate() {
+                    if m.len() != rig.parts.len() {
+                        return Err(GlbExportError::InvalidAnimation {
+                            clip: a.name.clone(),
+                            reason: format!(
+                                "sample {sample} has {} matrices for {} rig parts (clip {clip})",
+                                m.len(),
+                                rig.parts.len()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        write_animations(&mut json, &mut patched, parts, &node_view, &joint_locals)?;
+    }
+    if rig.is_some() {
+        if json["buffers"].as_array().is_none_or(Vec::is_empty) {
+            json["buffers"] = json!([{}]);
+        }
+        json["buffers"][0]["byteLength"] = json!(patched.len());
     }
 
     join_glb(&json, &patched)
@@ -401,6 +486,7 @@ fn write_animations(
     bin: &mut Vec<u8>,
     parts: &[ModelPart],
     animations: &[PartAnimation],
+    extra_locals: &[HashMap<usize, Vec<Mat4>>],
 ) -> Result<()> {
     let tree = NodeTree::read(json)?;
     let mut part_of_node: HashMap<usize, usize> = HashMap::new();
@@ -463,6 +549,11 @@ fn write_animations(
             }
         }
 
+        if let Some(extra) = extra_locals.get(clip_index) {
+            for (&node, samples) in extra {
+                locals.insert(node, samples.clone());
+            }
+        }
         let mut nodes: Vec<usize> = locals
             .iter()
             .filter(|(&node, samples)| {
@@ -492,7 +583,10 @@ fn write_animations(
                         "at {}s node {node} (part '{}') would need a shear or a zero \
                          scale, which glTF translation/rotation/scale can't express; \
                          its parents' scale is probably non-uniform",
-                        clip.times[sample], parts[part_of_node[&node]].name
+                        clip.times[sample],
+                        part_of_node
+                            .get(&node)
+                            .map_or("a generated joint", |&p| parts[p].name.as_str())
                     ))
                 })?;
                 if sample > 0 && previous.dot(r) < 0.0 {
@@ -524,7 +618,12 @@ fn write_animations(
         push(
             json,
             "animations",
-            json!({ "name": clip_name, "channels": channels, "samplers": samplers }),
+            json!({
+                "name": clip_name,
+                "channels": channels,
+                "samplers": samplers,
+                "extras": { "openstage": { "looping": clip.looping } }
+            }),
         );
     }
 
@@ -551,6 +650,413 @@ fn write_animations(
     }
     json["buffers"][0]["byteLength"] = json!(bin.len());
     Ok(())
+}
+
+// --- Segmented models: generated joints and skins -------------------------
+
+const COMPONENT_U16: u64 = 5123;
+
+/// One animatable part of a segmented model, in palette order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RigJoint {
+    pub name: String,
+    /// Index (into [`RigExport::parts`]) of the part it rides on.
+    pub parent: Option<usize>,
+    /// Model-space pivot; the part's joint sits there at rest.
+    pub pivot: Vec3,
+    /// Loader mesh-part index when this part is a whole mesh part (its
+    /// vertices that no segment took).
+    pub mesh_part: Option<usize>,
+    /// Loader mesh-part index the part's vertices live in.
+    pub source: usize,
+    /// Seam blend width it was segmented with (kept in the joint's extras).
+    pub blend_width: f32,
+}
+
+/// What [`export_glb_with_rig`] needs to write a segmented model.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RigExport {
+    /// Animatable parts in palette order: mesh parts first, then segments.
+    pub parts: Vec<RigJoint>,
+    /// Per merged vertex: palette slots (rig part index + 1).
+    pub joints: Vec<[u16; 4]>,
+    /// Per merged vertex: weights (sum 1).
+    pub weights: Vec<[f32; 4]>,
+    /// Loader mesh parts written as skinned meshes (the segmented ones).
+    pub skinned_mesh_parts: Vec<usize>,
+}
+
+struct BuiltRig {
+    /// Rig part → its joint node.
+    joint_node: HashMap<usize, usize>,
+    /// Rig part → the rig part whose joint is its joint's parent.
+    joint_parent: HashMap<usize, Option<usize>>,
+    /// Joint nodes an earlier export generated (their old clips are stale).
+    replaced_joints: HashSet<usize>,
+}
+
+fn openstage_part_of(node: &Value) -> Option<String> {
+    let o = &node["extras"]["openstage"];
+    if o["joint"].as_bool() == Some(true) {
+        o["part"].as_str().map(str::to_string)
+    } else {
+        None
+    }
+}
+
+fn detach(json: &mut Value, node: usize) {
+    if let Some(nodes) = json["nodes"].as_array_mut() {
+        for n in nodes.iter_mut() {
+            if let Some(children) = n.get_mut("children").and_then(Value::as_array_mut) {
+                children.retain(|c| c.as_u64() != Some(node as u64));
+            }
+        }
+        for n in nodes.iter_mut() {
+            let empty = n
+                .get("children")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            if empty {
+                n.as_object_mut().map(|o| o.remove("children"));
+            }
+        }
+    }
+    if let Some(scenes) = json["scenes"].as_array_mut() {
+        for scene in scenes {
+            if let Some(roots) = scene.get_mut("nodes").and_then(Value::as_array_mut) {
+                roots.retain(|c| c.as_u64() != Some(node as u64));
+            }
+        }
+    }
+}
+
+fn add_child(json: &mut Value, parent: Option<usize>, child: usize) {
+    match parent {
+        Some(p) => {
+            let node = &mut json["nodes"][p];
+            if !node["children"].is_array() {
+                node["children"] = json!([]);
+            }
+            node["children"]
+                .as_array_mut()
+                .expect("array")
+                .push(json!(child));
+        }
+        None => {
+            let scene = json["scene"].as_u64().unwrap_or(0) as usize;
+            if !json["scenes"].is_array() {
+                json["scenes"] = json!([{ "nodes": [] }]);
+            }
+            let scene_value = &mut json["scenes"][scene];
+            if !scene_value["nodes"].is_array() {
+                scene_value["nodes"] = json!([]);
+            }
+            scene_value["nodes"]
+                .as_array_mut()
+                .expect("array")
+                .push(json!(child));
+        }
+    }
+}
+
+fn append_u16_accessor(json: &mut Value, bin: &mut Vec<u8>, values: &[u16], kind: &str) -> usize {
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let offset = bin.len();
+    bin.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    let view = push(
+        json,
+        "bufferViews",
+        json!({ "buffer": 0, "byteOffset": offset, "byteLength": values.len() * 2 }),
+    );
+    push(
+        json,
+        "accessors",
+        json!({
+            "bufferView": view,
+            "componentType": COMPONENT_U16,
+            "count": values.len() / 4,
+            "type": kind
+        }),
+    )
+}
+
+/// Generate joints, skins and skin attributes for the segmented mesh parts.
+fn write_rig(
+    json: &mut Value,
+    bin: &mut Vec<u8>,
+    parts: &[ModelPart],
+    rig: &RigExport,
+) -> Result<BuiltRig> {
+    let vertex_count = parts
+        .iter()
+        .flat_map(|p| &p.primitives)
+        .map(|s| s.vertex_start + s.vertex_count)
+        .max()
+        .unwrap_or(0);
+    if rig.joints.len() != vertex_count || rig.weights.len() != vertex_count {
+        return Err(GlbExportError::VertexCountMismatch {
+            file: vertex_count,
+            edited: rig.joints.len().min(rig.weights.len()),
+        });
+    }
+    if rig.parts.len() + 1 > 64 {
+        return Err(GlbExportError::Unsupported(
+            "more than 63 animatable parts".into(),
+        ));
+    }
+    for (k, p) in rig.parts.iter().enumerate() {
+        if !p.pivot.is_finite() || p.parent.is_some_and(|q| q >= rig.parts.len() || q == k) {
+            return Err(GlbExportError::Unsupported(format!(
+                "rig part '{}' has a bad pivot or parent",
+                p.name
+            )));
+        }
+    }
+    let node_count = json["nodes"].as_array().map_or(0, Vec::len);
+    for &i in &rig.skinned_mesh_parts {
+        let part = parts.get(i).ok_or_else(|| {
+            GlbExportError::Unsupported(format!("skinned mesh part {i} does not exist"))
+        })?;
+        let node = part.node.filter(|&n| n < node_count).ok_or_else(|| {
+            GlbExportError::Unsupported(format!("part '{}' is not in the scene graph", part.name))
+        })?;
+        let shared = json["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .enumerate()
+            .any(|(n, v)| n != node && v["mesh"].as_u64() == Some(part.mesh as u64));
+        if shared {
+            return Err(GlbExportError::Unsupported(format!(
+                "the mesh of '{}' is drawn by several nodes; a segmented mesh must be used once",
+                part.name
+            )));
+        }
+    }
+
+    // Joints of earlier exports, by part name; detach them for rebuilding.
+    let mut existing: HashMap<String, usize> = HashMap::new();
+    let mut replaced_joints = HashSet::new();
+    for (n, node) in json["nodes"].as_array().expect("nodes").iter().enumerate() {
+        if let Some(name) = openstage_part_of(node) {
+            existing.entry(name).or_insert(n);
+            replaced_joints.insert(n);
+        }
+    }
+    for &n in &replaced_joints {
+        detach(json, n);
+    }
+
+    let exported: Vec<usize> = (0..rig.parts.len())
+        .filter(|&k| rig.skinned_mesh_parts.contains(&rig.parts[k].source))
+        .collect();
+    let mut joint_node: HashMap<usize, usize> = HashMap::new();
+    for &k in &exported {
+        let node = match existing.get(&rig.parts[k].name) {
+            Some(&n) => n,
+            None => push(json, "nodes", json!({})),
+        };
+        joint_node.insert(k, node);
+    }
+    let mut joint_parent: HashMap<usize, Option<usize>> = HashMap::new();
+    for &k in &exported {
+        let mut cursor = rig.parts[k].parent;
+        let mut steps = 0;
+        while let Some(p) = cursor {
+            if joint_node.contains_key(&p) || steps > rig.parts.len() {
+                break;
+            }
+            cursor = rig.parts[p].parent;
+            steps += 1;
+        }
+        joint_parent.insert(k, cursor.filter(|p| joint_node.contains_key(p)));
+    }
+    for &k in &exported {
+        let part = &rig.parts[k];
+        let parent = joint_parent[&k];
+        let local = part.pivot - parent.map_or(Vec3::ZERO, |p| rig.parts[p].pivot);
+        let node = joint_node[&k];
+        json["nodes"][node] = json!({
+            "name": part.name,
+            "translation": local.to_array(),
+            "extras": { "openstage": {
+                "joint": true,
+                "part": part.name,
+                "meshPart": part.mesh_part.is_some(),
+                "pivot": part.pivot.to_array(),
+                "blendWidth": part.blend_width
+            } }
+        });
+    }
+    for &k in &exported {
+        add_child(
+            json,
+            joint_parent[&k].map(|p| joint_node[&p]),
+            joint_node[&k],
+        );
+    }
+
+    for &i in &rig.skinned_mesh_parts {
+        let part = &parts[i];
+        let node = part.node.expect("checked above");
+        let members: Vec<usize> = exported
+            .iter()
+            .copied()
+            .filter(|&k| rig.parts[k].source == i)
+            .collect();
+        let own = members
+            .iter()
+            .position(|&k| rig.parts[k].mesh_part == Some(i))
+            .unwrap_or(0);
+        let ibm: Vec<f32> = members
+            .iter()
+            .flat_map(|&k| {
+                (Mat4::from_translation(-rig.parts[k].pivot) * part.world).to_cols_array()
+            })
+            .collect();
+        let ibm_accessor = append_accessor(json, bin, &ibm, "MAT4", false);
+        let skin = json!({
+            "joints": members.iter().map(|k| joint_node[k]).collect::<Vec<_>>(),
+            "inverseBindMatrices": ibm_accessor,
+            "extras": { "openstage": { "rig": true } }
+        });
+        let reuse = json["nodes"][node]["skin"]
+            .as_u64()
+            .map(|s| s as usize)
+            .filter(|&s| json["skins"][s]["extras"]["openstage"]["rig"].as_bool() == Some(true));
+        let skin_index = match reuse {
+            Some(s) => {
+                json["skins"][s] = skin;
+                s
+            }
+            None => push(json, "skins", skin),
+        };
+        json["nodes"][node]["skin"] = json!(skin_index);
+
+        let slot_to_joint: HashMap<u16, u16> = members
+            .iter()
+            .enumerate()
+            .map(|(j, &k)| ((k + 1) as u16, j as u16))
+            .collect();
+        for span in &part.primitives {
+            let mut joints: Vec<u16> = Vec::with_capacity(span.vertex_count * 4);
+            let mut weights: Vec<f32> = Vec::with_capacity(span.vertex_count * 4);
+            for v in span.vertex_range() {
+                let mut j = [0u16; 4];
+                let mut w = [0f32; 4];
+                let mut sum = 0.0;
+                for c in 0..4 {
+                    let weight = rig.weights[v][c];
+                    if weight > 0.0 {
+                        if let Some(&joint) = slot_to_joint.get(&rig.joints[v][c]) {
+                            j[c] = joint;
+                            w[c] = weight;
+                            sum += weight;
+                        }
+                    }
+                }
+                if sum <= 1e-6 {
+                    j = [own as u16, 0, 0, 0];
+                    w = [1.0, 0.0, 0.0, 0.0];
+                } else {
+                    for x in &mut w {
+                        *x /= sum;
+                    }
+                }
+                joints.extend(j);
+                weights.extend(w);
+            }
+            let joints_accessor = append_u16_accessor(json, bin, &joints, "VEC4");
+            let weights_accessor = append_accessor(json, bin, &weights, "VEC4", false);
+            let mesh = &mut json["meshes"][part.mesh]["primitives"];
+            let Some(primitives) = mesh.as_array_mut() else {
+                return Err(GlbExportError::Malformed(format!(
+                    "mesh {} has no primitives",
+                    part.mesh
+                )));
+            };
+            let mut found = false;
+            for primitive in primitives.iter_mut() {
+                if primitive["attributes"]["POSITION"].as_u64()
+                    == Some(span.position_accessor as u64)
+                {
+                    primitive["attributes"]["JOINTS_0"] = json!(joints_accessor);
+                    primitive["attributes"]["WEIGHTS_0"] = json!(weights_accessor);
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(GlbExportError::Malformed(format!(
+                    "no primitive of mesh {} uses POSITION accessor {}",
+                    part.mesh, span.position_accessor
+                )));
+            }
+        }
+    }
+    Ok(BuiltRig {
+        joint_node,
+        joint_parent,
+        replaced_joints,
+    })
+}
+
+/// Drop earlier clips that only moved joints this export regenerates (the
+/// app re-imported them as part clips and is writing them again).
+fn remove_replaced_animations(json: &mut Value, replaced: &HashSet<usize>) {
+    if replaced.is_empty() {
+        return;
+    }
+    if let Some(animations) = json["animations"].as_array_mut() {
+        animations.retain(|a| {
+            let channels = a["channels"].as_array().cloned().unwrap_or_default();
+            channels.is_empty()
+                || !channels.iter().all(|c| {
+                    c["target"]["node"]
+                        .as_u64()
+                        .is_some_and(|n| replaced.contains(&(n as usize)))
+                })
+        });
+        if animations.is_empty() {
+            json.as_object_mut().map(|o| o.remove("animations"));
+        }
+    }
+}
+
+/// Per clip: joint node → local matrix per sample.
+fn joint_locals(
+    _json: &Value,
+    rig: &RigExport,
+    built: &BuiltRig,
+    animations: &[PartAnimation],
+) -> Result<Vec<HashMap<usize, Vec<Mat4>>>> {
+    let mut out = Vec::with_capacity(animations.len());
+    for clip in animations {
+        let mut locals: HashMap<usize, Vec<Mat4>> = HashMap::new();
+        for sample in &clip.part_matrices {
+            if sample.len() != rig.parts.len() {
+                return Err(GlbExportError::InvalidAnimation {
+                    clip: clip.name.clone(),
+                    reason: format!(
+                        "{} matrices for {} rig parts",
+                        sample.len(),
+                        rig.parts.len()
+                    ),
+                });
+            }
+            let world = |k: usize| sample[k] * Mat4::from_translation(rig.parts[k].pivot);
+            for (&k, &node) in &built.joint_node {
+                let parent = built.joint_parent[&k].map_or(Mat4::IDENTITY, world);
+                locals
+                    .entry(node)
+                    .or_default()
+                    .push(parent.inverse() * world(k));
+            }
+        }
+        out.push(locals);
+    }
+    Ok(out)
 }
 
 fn validate_clip(clip: &PartAnimation, part_count: usize) -> std::result::Result<(), String> {
@@ -616,6 +1122,7 @@ fn append_accessor(
     let width = match kind {
         "SCALAR" => 1,
         "VEC3" => 3,
+        "MAT4" => 16,
         _ => 4,
     };
     let mut accessor = json!({
@@ -933,6 +1440,7 @@ mod tests {
             .collect();
         PartAnimation {
             name: "spin".into(),
+            looping: false,
             times,
             part_matrices,
         }
