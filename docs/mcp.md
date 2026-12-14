@@ -39,10 +39,11 @@ Environment: `POLY_PIZZA_API_KEY` (optional, see below).
 
 ## Register the server
 
-Use absolute paths. On this machine (built with `cargo build --release -p openstage_mcp -p avatar_desktop`):
+Use absolute paths. Below, `<repo>` is the folder you cloned OpenStage into
+(build first with `cargo build --release -p openstage_mcp -p avatar_desktop`):
 
 ```
-C:\Users\shrey\OneDrive\Desktop\work\khudka\Character_selector\avatar-studio\target\release\openstage_mcp.exe
+<repo>\target\release\openstage_mcp.exe
 ```
 
 The server starts `avatar_desktop.exe` from the same folder on first use of a
@@ -53,21 +54,21 @@ before the first state call.
 **Claude Code** (one line, then `claude mcp list`):
 
 ```
-claude mcp add --scope user --transport stdio openstage -- "C:\Users\shrey\OneDrive\Desktop\work\khudka\Character_selector\avatar-studio\target\release\openstage_mcp.exe"
+claude mcp add --scope user --transport stdio openstage -- "<repo>\target\release\openstage_mcp.exe"
 ```
 
 **Codex** (CLI, IDE extension, ChatGPT desktop): add to `~/.codex/config.toml`
-(`C:\Users\shrey\.codex\config.toml`):
+(`%USERPROFILE%\.codex\config.toml` on Windows):
 
 ```toml
 [mcp_servers.openstage]
-command = "C:\\Users\\shrey\\OneDrive\\Desktop\\work\\khudka\\Character_selector\\avatar-studio\\target\\release\\openstage_mcp.exe"
+command = "<repo>\\target\\release\\openstage_mcp.exe"
 args = []
 startup_timeout_sec = 20
 tool_timeout_sec = 180
 ```
 
-or `codex mcp add openstage -- "C:\Users\shrey\OneDrive\Desktop\work\khudka\Character_selector\avatar-studio\target\release\openstage_mcp.exe"`, then raise the two timeouts in the file.
+or `codex mcp add openstage -- "<repo>\target\release\openstage_mcp.exe"`, then raise the two timeouts in the file.
 
 Generic examples (any machine) follow.
 
